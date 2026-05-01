@@ -327,9 +327,10 @@ impl App {
                 for tab in self.tabs.iter_mut() {
                     tab.prs_loaded.insert(repo_id);
                 }
+                let prs = self.cache.list_prs(repo_id).await?;
                 let matches = self.tab().current_repo().map(|r| r.id == repo_id).unwrap_or(false);
+                self.refresh_detail_from(&prs, None);
                 if matches {
-                    let prs = self.cache.list_prs(repo_id).await?;
                     let tab = self.tab_mut();
                     tab.prs = prs;
                     if tab.pr_idx >= tab.prs.len() {
@@ -341,9 +342,10 @@ impl App {
                 for tab in self.tabs.iter_mut() {
                     tab.issues_loaded.insert(repo_id);
                 }
+                let issues = self.cache.list_issues(repo_id).await?;
                 let matches = self.tab().current_repo().map(|r| r.id == repo_id).unwrap_or(false);
+                self.refresh_detail_from(&[], Some(&issues));
                 if matches {
-                    let issues = self.cache.list_issues(repo_id).await?;
                     let tab = self.tab_mut();
                     tab.issues = issues;
                     if tab.issue_idx >= tab.issues.len() {
@@ -384,6 +386,7 @@ impl App {
             }
             SyncEvent::AllPrsUpdated => {
                 let prs = self.cache.list_all_open_prs().await?;
+                self.refresh_detail_from(&prs, None);
                 let tab = self.tab_mut();
                 tab.all_prs = prs;
                 tab.all_prs_loaded = true;
@@ -393,6 +396,24 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn refresh_detail_from(&mut self, prs: &[PullRequest], issues: Option<&[Issue]>) {
+        for tab in self.tabs.iter_mut() {
+            let Some(d) = tab.detail.as_mut() else { continue };
+            if let Some(p) = d.pr.as_mut() {
+                if let Some(fresh) = prs.iter().find(|x| x.id == p.id) {
+                    *p = fresh.clone();
+                }
+            }
+            if let Some(i) = d.issue.as_mut() {
+                if let Some(list) = issues {
+                    if let Some(fresh) = list.iter().find(|x| x.id == i.id) {
+                        *i = fresh.clone();
+                    }
+                }
+            }
+        }
     }
 
     pub async fn refresh_current_view(&mut self) -> Result<()> {

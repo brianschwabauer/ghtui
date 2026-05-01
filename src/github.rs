@@ -139,11 +139,22 @@ impl Github {
         name: &str,
         include_closed: bool,
     ) -> Result<Vec<PullRequest>> {
-        let states = if include_closed {
-            "[OPEN, CLOSED, MERGED]"
-        } else {
-            "[OPEN]"
-        };
+        let mut out = self.list_prs_with_states(owner, name, "[OPEN]").await?;
+        if include_closed {
+            let mut closed = self
+                .list_prs_with_states(owner, name, "[CLOSED, MERGED]")
+                .await?;
+            out.append(&mut closed);
+        }
+        Ok(out)
+    }
+
+    async fn list_prs_with_states(
+        &self,
+        owner: &str,
+        name: &str,
+        states: &str,
+    ) -> Result<Vec<PullRequest>> {
         let query = format!(
             r#"
         query($owner: String!, $name: String!) {{
@@ -187,11 +198,17 @@ impl Github {
     }
 
     pub async fn list_all_prs_for_viewer(&self, include_closed: bool) -> Result<Vec<PullRequest>> {
-        let states = if include_closed {
-            "[OPEN, CLOSED, MERGED]"
-        } else {
-            "[OPEN]"
-        };
+        let mut out = self.list_viewer_prs_with_states("[OPEN]").await?;
+        if include_closed {
+            let mut closed = self
+                .list_viewer_prs_with_states("[CLOSED, MERGED]")
+                .await?;
+            out.append(&mut closed);
+        }
+        Ok(out)
+    }
+
+    async fn list_viewer_prs_with_states(&self, states: &str) -> Result<Vec<PullRequest>> {
         let query = format!(
             r#"
         query {{
@@ -246,11 +263,22 @@ impl Github {
         name: &str,
         include_closed: bool,
     ) -> Result<Vec<Issue>> {
-        let states = if include_closed {
-            "[OPEN, CLOSED]"
-        } else {
-            "[OPEN]"
-        };
+        let mut out = self.list_issues_with_states(owner, name, "[OPEN]").await?;
+        if include_closed {
+            let mut closed = self
+                .list_issues_with_states(owner, name, "[CLOSED]")
+                .await?;
+            out.append(&mut closed);
+        }
+        Ok(out)
+    }
+
+    async fn list_issues_with_states(
+        &self,
+        owner: &str,
+        name: &str,
+        states: &str,
+    ) -> Result<Vec<Issue>> {
         let query = format!(
             r#"
         query($owner: String!, $name: String!) {{

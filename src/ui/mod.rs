@@ -41,7 +41,7 @@ pub fn render(f: &mut Frame, app: &App) {
         area,
     );
 
-    let narrow = main.width < 100;
+    let narrow = main.width < 135;
     let left_width = if narrow { 28 } else { 32 };
     let readme_full = app.tab().view == RepoView::Readme && !app.tab().is_all_view();
     let show_preview = !narrow && !readme_full;

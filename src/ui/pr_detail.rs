@@ -72,7 +72,7 @@ pub fn render_pr(
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(pr_action_hint(pr), MOCHA.dim())));
 
-    let (scroll, max) = clamp_scroll(app.tab().detail_scroll, &lines, area.height);
+    let (scroll, max) = clamp_scroll(app.tab().detail_scroll, &lines, area.width, area.height);
     app.tab().detail_max_scroll.set(max);
     let p = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0));
     f.render_widget(p, area);
@@ -100,7 +100,7 @@ fn pr_action_hint(pr: &PullRequest) -> String {
     } else {
         parts.extend(["[c] comment", "[d] diff"]);
     }
-    parts.extend(["[o] open", "[y] yank", "[q] back"]);
+    parts.extend(["[o] open", "[y] yank"]);
     parts.join("   ")
 }
 
@@ -111,7 +111,7 @@ fn issue_action_hint(is: &Issue) -> String {
     } else {
         parts.extend(["[U] reopen", "[c] comment", "[r] rename"]);
     }
-    parts.extend(["[o] open", "[y] yank", "[q] back"]);
+    parts.extend(["[o] open", "[y] yank"]);
     parts.join("   ")
 }
 
@@ -157,7 +157,7 @@ pub fn render_issue(
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(issue_action_hint(is), MOCHA.dim())));
 
-    let (scroll, max) = clamp_scroll(app.tab().detail_scroll, &lines, area.height);
+    let (scroll, max) = clamp_scroll(app.tab().detail_scroll, &lines, area.width, area.height);
     app.tab().detail_max_scroll.set(max);
     let p = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0));
     f.render_widget(p, area);
@@ -193,11 +193,26 @@ fn append_comments(lines: &mut Vec<Line<'static>>, comments: &[Comment], loaded:
     }
 }
 
-fn clamp_scroll(requested: u16, lines: &[Line], view_height: u16) -> (u16, u16) {
-    let total = lines.len() as u16;
+fn clamp_scroll(requested: u16, lines: &[Line], view_width: u16, view_height: u16) -> (u16, u16) {
+    let total = wrapped_row_count(lines, view_width);
     let visible = view_height.saturating_sub(1);
     let max = total.saturating_sub(visible);
     (requested.min(max), max)
+}
+
+fn wrapped_row_count(lines: &[Line], width: u16) -> u16 {
+    let w = width.max(1) as u32;
+    let mut total: u32 = 0;
+    for line in lines {
+        let chars: u32 = line
+            .spans
+            .iter()
+            .map(|s| s.content.chars().count() as u32)
+            .sum();
+        let rows = if chars == 0 { 1 } else { (chars + w - 1) / w };
+        total = total.saturating_add(rows);
+    }
+    total.min(u16::MAX as u32) as u16
 }
 
 pub fn render_markdown_to_string(md: &str, _width: usize) -> String {

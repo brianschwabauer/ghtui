@@ -125,8 +125,7 @@ fn pr_item(p: &PullRequest, show_repo: bool) -> ListItem<'static> {
         Style::default().fg(MOCHA.overlay1)
     };
     let mut top: Vec<Span> = Vec::new();
-    top.push(Span::styled(format!("#{:<5}", p.number), Style::default().fg(MOCHA.overlay1)));
-    top.push(Span::raw(" "));
+    top.push(Span::styled(format!("#{} ", p.number), Style::default().fg(MOCHA.overlay1)));
     top.push(Span::styled(truncate(&p.title, 70), title_style));
     if p.draft {
         top.push(Span::raw(" "));
@@ -230,8 +229,7 @@ fn issue_item(i: &Issue) -> ListItem<'static> {
         Style::default().fg(MOCHA.overlay1)
     };
     let mut top: Vec<Span> = vec![
-        Span::styled(format!("#{:<5}", i.number), Style::default().fg(MOCHA.overlay1)),
-        Span::raw(" "),
+        Span::styled(format!("#{} ", i.number), Style::default().fg(MOCHA.overlay1)),
         Span::styled(truncate(&i.title, 70), title_style),
     ];
     if !is_open {
@@ -277,7 +275,7 @@ fn render_readme(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
         return;
     }
     let lines = markdown::render(&app.tab().readme);
-    let total = lines.len() as u16;
+    let total = wrapped_row_count(&lines, area.width);
     let visible = area.height.saturating_sub(1);
     let max_scroll = total.saturating_sub(visible);
     app.tab().readme_max_scroll.set(max_scroll);
@@ -287,6 +285,21 @@ fn render_readme(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0));
     f.render_widget(p, area);
+}
+
+fn wrapped_row_count(lines: &[Line], width: u16) -> u16 {
+    let w = width.max(1) as u32;
+    let mut total: u32 = 0;
+    for line in lines {
+        let chars: u32 = line
+            .spans
+            .iter()
+            .map(|s| s.content.chars().count() as u32)
+            .sum();
+        let rows = if chars == 0 { 1 } else { (chars + w - 1) / w };
+        total = total.saturating_add(rows);
+    }
+    total.min(u16::MAX as u32) as u16
 }
 
 fn truncate(s: &str, max: usize) -> String {
