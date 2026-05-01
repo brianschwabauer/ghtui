@@ -18,12 +18,24 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
 
     if app.tab().pane == Pane::Repos {
         render_repo_preview(f, app, inner);
-    } else {
-        match app.tab().view {
-            RepoView::Prs => render_pr_preview(f, app, inner),
-            RepoView::Issues => render_issue_preview(f, app, inner),
-            RepoView::Readme => render_readme_preview(f, app, inner),
+        return;
+    }
+    match app.tab().view {
+        RepoView::Prs => {
+            if app.current_visible_pr().is_some() {
+                render_pr_preview(f, app, inner);
+            } else {
+                render_repo_preview(f, app, inner);
+            }
         }
+        RepoView::Issues => {
+            if app.current_visible_issue().is_some() {
+                render_issue_preview(f, app, inner);
+            } else {
+                render_repo_preview(f, app, inner);
+            }
+        }
+        RepoView::Readme => render_readme_preview(f, app, inner),
     }
 }
 
@@ -70,7 +82,7 @@ fn render_repo_preview(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_pr_preview(f: &mut Frame, app: &App, area: Rect) {
-    let Some(pr) = app.tab().current_pr() else {
+    let Some(pr) = app.current_visible_pr() else {
         f.render_widget(Paragraph::new("").style(MOCHA.dim()), area);
         return;
     };
@@ -120,7 +132,7 @@ fn render_pr_preview(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_issue_preview(f: &mut Frame, app: &App, area: Rect) {
-    let Some(is) = app.tab().current_issue() else {
+    let Some(is) = app.current_visible_issue() else {
         f.render_widget(Paragraph::new("").style(MOCHA.dim()), area);
         return;
     };

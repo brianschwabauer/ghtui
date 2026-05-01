@@ -1171,6 +1171,24 @@ impl App {
         self.tab_mut().issue_idx = issue_idx;
     }
 
+    pub fn current_visible_pr(&self) -> Option<&PullRequest> {
+        let visible = self.filtered_pr_indices();
+        let idx = self.tab().pr_idx;
+        if !visible.contains(&idx) {
+            return None;
+        }
+        self.tab().current_pr()
+    }
+
+    pub fn current_visible_issue(&self) -> Option<&Issue> {
+        let visible = self.filtered_issue_indices();
+        let idx = self.tab().issue_idx;
+        if !visible.contains(&idx) {
+            return None;
+        }
+        self.tab().current_issue()
+    }
+
     pub fn snap_pr_to_visible(&mut self) {
         let visible = self.filtered_pr_indices();
         let cur = self.tab().pr_idx;
@@ -1363,12 +1381,12 @@ impl App {
             }
             Pane::Middle => match self.tab().view {
                 RepoView::Prs => {
-                    if let Some(pr) = self.tab().current_pr().cloned() {
+                    if let Some(pr) = self.current_visible_pr().cloned() {
                         self.open_pr_detail(pr).await;
                     }
                 }
                 RepoView::Issues => {
-                    if let Some(issue) = self.tab().current_issue().cloned() {
+                    if let Some(issue) = self.current_visible_issue().cloned() {
                         self.tab_mut().detail = Some(Detail {
                             kind: DetailKind::Issue,
                             pr: None,
@@ -1505,8 +1523,8 @@ impl App {
         match self.tab().pane {
             Pane::Repos => self.tab().current_repo().map(|r| r.html_url()),
             Pane::Middle => match self.tab().view {
-                RepoView::Prs => self.tab().current_pr().map(|p| p.html_url()),
-                RepoView::Issues => self.tab().current_issue().map(|i| i.html_url()),
+                RepoView::Prs => self.current_visible_pr().map(|p| p.html_url()),
+                RepoView::Issues => self.current_visible_issue().map(|i| i.html_url()),
                 RepoView::Readme => self.tab().current_repo().map(|r| r.html_url()),
             },
         }
@@ -1584,7 +1602,7 @@ impl App {
             }
         }
         if self.tab().pane == Pane::Middle && self.tab().view == RepoView::Prs {
-            return self.tab().current_pr().cloned();
+            return self.current_visible_pr().cloned();
         }
         None
     }
@@ -1596,7 +1614,7 @@ impl App {
             }
         }
         if self.tab().pane == Pane::Middle && self.tab().view == RepoView::Issues {
-            return self.tab().current_issue().cloned();
+            return self.current_visible_issue().cloned();
         }
         None
     }
