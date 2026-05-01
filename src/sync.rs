@@ -12,11 +12,11 @@ use crate::models::{Comment, SyncStatus};
 #[derive(Debug, Clone)]
 pub enum SyncRequest {
     RefreshRepos,
-    RefreshPrs { repo_id: i64, owner: String, name: String },
-    RefreshIssues { repo_id: i64, owner: String, name: String },
+    RefreshPrs { repo_id: i64, owner: String, name: String, include_closed: bool },
+    RefreshIssues { repo_id: i64, owner: String, name: String, include_closed: bool },
     RefreshReadme { repo_id: i64, owner: String, name: String },
     FetchPrComments { owner: String, name: String, number: i64 },
-    RefreshAllPrs,
+    RefreshAllPrs { include_closed: bool },
     Tick,
 }
 
@@ -85,11 +85,11 @@ impl Syncer {
         let _ = self.events.send(SyncEvent::Status(SyncStatus::Syncing)).await;
         let res = match &req {
             SyncRequest::RefreshRepos | SyncRequest::Tick => self.refresh_repos().await,
-            SyncRequest::RefreshPrs { repo_id, owner, name } => {
-                self.refresh_prs(*repo_id, owner, name).await
+            SyncRequest::RefreshPrs { repo_id, owner, name, include_closed } => {
+                self.refresh_prs(*repo_id, owner, name, *include_closed).await
             }
-            SyncRequest::RefreshIssues { repo_id, owner, name } => {
-                self.refresh_issues(*repo_id, owner, name).await
+            SyncRequest::RefreshIssues { repo_id, owner, name, include_closed } => {
+                self.refresh_issues(*repo_id, owner, name, *include_closed).await
             }
             SyncRequest::RefreshReadme { repo_id, owner, name } => {
                 self.refresh_readme(*repo_id, owner, name).await
@@ -97,7 +97,9 @@ impl Syncer {
             SyncRequest::FetchPrComments { owner, name, number } => {
                 self.fetch_pr_comments(owner, name, *number).await
             }
-            SyncRequest::RefreshAllPrs => self.refresh_all_prs().await,
+            SyncRequest::RefreshAllPrs { include_closed } => {
+                self.refresh_all_prs(*include_closed).await
+            }
         };
         in_flight.remove(&key);
         match res {
@@ -125,20 +127,32 @@ impl Syncer {
         Ok(())
     }
 
-    async fn refresh_prs(&self, repo_id: i64, owner: &str, name: &str) -> Result<()> {
-        let prs = self.gh.list_prs(owner, name).await?;
-        self.cache.upsert_prs(repo_id, &prs).await?;
+    async fn refresh_prs(
+        &self,
+        repo_id: i64,
+        owner: &str,
+        name: &str,
+        include_closed: bool,
+    ) -> Result<()> {
+        let prs = self.gh.list_prs(owner, name, include_closed).await?;
+        self.cache.upsert_prs(repo_id, &prs, include_closed).await?;
         self.cache.record_sync(&format!("prs:{}", repo_id), "ok").await?;
         let _ = self.events.send(SyncEvent::PrsUpdated(repo_id)).await;
         Ok(())
     }
 
-    async fn refresh_issues(&self, repo_id: i64, owner: &str, name: &str) -> Result<()> {
-        let mut issues = self.gh.list_issues(owner, name).await?;
+    async fn refresh_issues(
+        &self,
+        repo_id: i64,
+        owner: &str,
+        name: &str,
+        include_closed: bool,
+    ) -> Result<()> {
+        let mut issues = self.gh.list_issues(owner, name, include_closed).await?;
         for i in issues.iter_mut() {
             i.repo_id = repo_id;
         }
-        self.cache.upsert_issues(repo_id, &issues).await?;
+        self.cache.upsert_issues(repo_id, &issues, include_closed).await?;
         self.cache.record_sync(&format!("issues:{}", repo_id), "ok").await?;
         let _ = self.events.send(SyncEvent::IssuesUpdated(repo_id)).await;
         Ok(())
@@ -160,8 +174,8 @@ impl Syncer {
         Ok(())
     }
 
-    async fn refresh_all_prs(&self) -> Result<()> {
-        let prs = self.gh.list_all_open_prs().await?;
+    async fn refresh_all_prs(&self, include_closed: bool) -> Result<()> {
+        let prs = self.gh.list_all_prs_for_viewer(include_closed).await?;
         let mut by_repo: std::collections::HashMap<i64, Vec<crate::models::PullRequest>> =
             std::collections::HashMap::new();
         for p in prs {
@@ -169,7 +183,7 @@ impl Syncer {
         }
         for (repo_id, list) in by_repo {
             if repo_id != 0 {
-                self.cache.upsert_prs(repo_id, &list).await?;
+                let _ = self.cache.upsert_prs(repo_id, &list, include_closed).await;
             }
         }
         self.cache.record_sync("all_prs", "ok").await?;
@@ -185,6 +199,6 @@ fn req_key(r: &SyncRequest) -> String {
         SyncRequest::RefreshIssues { repo_id, .. } => format!("issues:{}", repo_id),
         SyncRequest::RefreshReadme { repo_id, .. } => format!("readme:{}", repo_id),
         SyncRequest::FetchPrComments { number, .. } => format!("comments:{}", number),
-        SyncRequest::RefreshAllPrs => "all_prs".into(),
+        SyncRequest::RefreshAllPrs { .. } => "all_prs".into(),
     }
 }

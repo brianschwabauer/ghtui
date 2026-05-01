@@ -93,7 +93,7 @@ async fn run() -> Result<()> {
     let (sync_tx, sync_rx) = Syncer::spawn(cache.clone(), gh.clone(), cfg.sync_interval_secs);
 
     let mut app = App::new(cache, gh, sync_tx, sync_rx, cfg, args.cd_file).await?;
-    let _ = app.sync_tx.send(crate::sync::SyncRequest::RefreshAllPrs).await;
+    let _ = app.sync_tx.send(crate::sync::SyncRequest::RefreshAllPrs { include_closed: false }).await;
 
     let mut terminal = enter_terminal()?;
     let result = main_loop(&mut app, &mut terminal).await;

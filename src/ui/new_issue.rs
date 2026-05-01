@@ -10,6 +10,7 @@ use crate::error::Result;
 use crate::models::Repo;
 use crate::theme::MOCHA;
 use crate::ui::centered;
+use crate::ui::text_edit::TextEdit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewIssueField {
@@ -22,8 +23,8 @@ pub enum NewIssueField {
 pub struct NewIssueState {
     pub repo: Repo,
     pub field: NewIssueField,
-    pub title: String,
-    pub body: String,
+    pub title: TextEdit,
+    pub body: TextEdit,
     pub error: Option<String>,
 }
 
@@ -32,8 +33,8 @@ impl NewIssueState {
         Self {
             repo,
             field: NewIssueField::Title,
-            title: String::new(),
-            body: String::new(),
+            title: TextEdit::new(),
+            body: TextEdit::new(),
             error: None,
         }
     }
@@ -52,6 +53,14 @@ impl NewIssueState {
             NewIssueField::Body => NewIssueField::Title,
             NewIssueField::Submit => NewIssueField::Body,
         };
+    }
+
+    fn current_edit(&mut self) -> Option<&mut TextEdit> {
+        match self.field {
+            NewIssueField::Title => Some(&mut self.title),
+            NewIssueField::Body => Some(&mut self.body),
+            NewIssueField::Submit => None,
+        }
     }
 }
 
@@ -79,8 +88,8 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         ])
         .split(inner);
 
-    field_widget(f, chunks[0], "Title", &s.title, s.field == NewIssueField::Title, false);
-    field_widget(f, chunks[1], "Body", &s.body, s.field == NewIssueField::Body, true);
+    field_widget(f, chunks[0], "Title", &s.title, s.field == NewIssueField::Title);
+    field_widget(f, chunks[1], "Body", &s.body, s.field == NewIssueField::Body);
 
     let submit_focus = s.field == NewIssueField::Submit;
     let submit = Line::from(vec![
@@ -98,7 +107,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::raw("    "),
         Span::styled(
-            "Tab next · Enter submit (Body: newline · Shift+Enter submit) · Esc cancel",
+            "Tab next · Enter submit (Body: newline · Ctrl+S submit) · Esc cancel",
             MOCHA.dim(),
         ),
     ]);
@@ -114,14 +123,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn field_widget(
-    f: &mut Frame,
-    area: Rect,
-    label: &str,
-    value: &str,
-    focused: bool,
-    multiline: bool,
-) {
+fn field_widget(f: &mut Frame, area: Rect, label: &str, value: &TextEdit, focused: bool) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(MOCHA.block_border(focused))
@@ -129,29 +131,16 @@ fn field_widget(
         .title_style(if focused { MOCHA.focus() } else { MOCHA.muted() });
     let inner = block.inner(area);
     f.render_widget(block, area);
-    if multiline {
-        let mut lines: Vec<Line> = value
-            .split('\n')
-            .map(|s| Line::from(Span::styled(s.to_string(), MOCHA.fg())))
-            .collect();
-        if focused {
-            if let Some(last) = lines.last_mut() {
-                last.spans.push(Span::styled("█", Style::default().fg(MOCHA.peach)));
-            } else {
-                lines.push(Line::from(Span::styled("█", Style::default().fg(MOCHA.peach))));
-            }
-        }
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-    } else {
-        let mut line = vec![Span::styled(value.to_string(), MOCHA.fg())];
-        if focused {
-            line.push(Span::styled("█", Style::default().fg(MOCHA.peach)));
-        }
-        f.render_widget(Paragraph::new(Line::from(line)).wrap(Wrap { trim: false }), inner);
-    }
+    let lines = value.render(focused, MOCHA.fg());
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 pub async fn handle_key(app: &mut App, k: KeyEvent) -> Result<()> {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && matches!(k.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+        submit(app).await?;
+        return Ok(());
+    }
     let Some(s) = app.new_issue.as_mut() else {
         app.overlay = Overlay::None;
         return Ok(());
@@ -166,24 +155,47 @@ pub async fn handle_key(app: &mut App, k: KeyEvent) -> Result<()> {
         KeyCode::Enter => {
             let shift = k.modifiers.contains(KeyModifiers::SHIFT);
             match s.field {
-                NewIssueField::Body if !shift => s.body.push('\n'),
+                NewIssueField::Body if !shift => s.body.insert('\n'),
                 _ => submit(app).await?,
             }
         }
-        KeyCode::Char(c) => match s.field {
-            NewIssueField::Title => s.title.push(c),
-            NewIssueField::Body => s.body.push(c),
-            _ => {}
-        },
-        KeyCode::Backspace => match s.field {
-            NewIssueField::Title => {
-                s.title.pop();
+        KeyCode::Left => {
+            if let Some(e) = s.current_edit() {
+                e.left();
             }
-            NewIssueField::Body => {
-                s.body.pop();
+        }
+        KeyCode::Right => {
+            if let Some(e) = s.current_edit() {
+                e.right();
             }
-            _ => {}
-        },
+        }
+        KeyCode::Up if matches!(s.field, NewIssueField::Body) => s.body.up(),
+        KeyCode::Down if matches!(s.field, NewIssueField::Body) => s.body.down(),
+        KeyCode::Home => {
+            if let Some(e) = s.current_edit() {
+                e.home();
+            }
+        }
+        KeyCode::End => {
+            if let Some(e) = s.current_edit() {
+                e.end();
+            }
+        }
+        KeyCode::Char(c) => {
+            if let Some(e) = s.current_edit() {
+                e.insert(c);
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(e) = s.current_edit() {
+                e.backspace();
+            }
+        }
+        KeyCode::Delete => {
+            if let Some(e) = s.current_edit() {
+                e.delete();
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -191,7 +203,7 @@ pub async fn handle_key(app: &mut App, k: KeyEvent) -> Result<()> {
 
 async fn submit(app: &mut App) -> Result<()> {
     let Some(s) = app.new_issue.take() else { return Ok(()) };
-    if s.title.trim().is_empty() {
+    if s.title.as_str().trim().is_empty() {
         let mut s = s;
         s.error = Some("title is required".into());
         app.new_issue = Some(s);
@@ -199,7 +211,7 @@ async fn submit(app: &mut App) -> Result<()> {
     }
     match app
         .gh
-        .create_issue(&s.repo.owner, &s.repo.name, &s.title, &s.body)
+        .create_issue(&s.repo.owner, &s.repo.name, s.title.as_str(), s.body.as_str())
         .await
     {
         Ok(num) => {
@@ -211,6 +223,7 @@ async fn submit(app: &mut App) -> Result<()> {
                     repo_id: s.repo.id,
                     owner: s.repo.owner.clone(),
                     name: s.repo.name.clone(),
+                    include_closed: app.show_closed,
                 })
                 .await;
         }

@@ -10,6 +10,7 @@ use crate::error::Result;
 use crate::models::Repo;
 use crate::theme::MOCHA;
 use crate::ui::centered;
+use crate::ui::text_edit::TextEdit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewPrField {
@@ -25,25 +26,25 @@ pub enum NewPrField {
 pub struct NewPrState {
     pub repo: Repo,
     pub field: NewPrField,
-    pub head: String,
-    pub base: String,
-    pub title: String,
-    pub body: String,
+    pub title: TextEdit,
+    pub head: TextEdit,
+    pub base: TextEdit,
+    pub body: TextEdit,
     pub draft: bool,
     pub error: Option<String>,
 }
 
 impl NewPrState {
     pub fn new(repo: Repo) -> Self {
-        let base = repo.default_branch.clone();
-        let head = detect_local_branch(&repo).unwrap_or_default();
+        let base = TextEdit::from(repo.default_branch.clone());
+        let head = TextEdit::from(detect_local_branch(&repo).unwrap_or_default());
         Self {
             repo,
             field: NewPrField::Title,
+            title: TextEdit::new(),
             head,
             base,
-            title: String::new(),
-            body: String::new(),
+            body: TextEdit::new(),
             draft: false,
             error: None,
         }
@@ -69,6 +70,16 @@ impl NewPrState {
             NewPrField::Draft => NewPrField::Body,
             NewPrField::Submit => NewPrField::Draft,
         };
+    }
+
+    fn current_edit(&mut self) -> Option<&mut TextEdit> {
+        match self.field {
+            NewPrField::Title => Some(&mut self.title),
+            NewPrField::Head => Some(&mut self.head),
+            NewPrField::Base => Some(&mut self.base),
+            NewPrField::Body => Some(&mut self.body),
+            _ => None,
+        }
     }
 }
 
@@ -99,10 +110,10 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         ])
         .split(inner);
 
-    field_widget(f, chunks[0], "Title", &s.title, s.field == NewPrField::Title, false);
-    field_widget(f, chunks[1], "Head", &s.head, s.field == NewPrField::Head, false);
-    field_widget(f, chunks[2], "Base", &s.base, s.field == NewPrField::Base, false);
-    field_widget(f, chunks[3], "Body", &s.body, s.field == NewPrField::Body, true);
+    field_widget(f, chunks[0], "Title", &s.title, s.field == NewPrField::Title);
+    field_widget(f, chunks[1], "Head", &s.head, s.field == NewPrField::Head);
+    field_widget(f, chunks[2], "Base", &s.base, s.field == NewPrField::Base);
+    field_widget(f, chunks[3], "Body", &s.body, s.field == NewPrField::Body);
 
     let draft_focus = s.field == NewPrField::Draft;
     let draft = Line::from(vec![
@@ -135,7 +146,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::raw("    "),
         Span::styled(
-            "Tab next · Enter submit (Body: newline · Shift+Enter submit) · Esc cancel",
+            "Tab next · Enter submit (Body: newline · Ctrl+S submit) · Esc cancel",
             MOCHA.dim(),
         ),
     ]);
@@ -151,7 +162,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn field_widget(f: &mut Frame, area: Rect, label: &str, value: &str, focused: bool, multiline: bool) {
+fn field_widget(f: &mut Frame, area: Rect, label: &str, value: &TextEdit, focused: bool) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(MOCHA.block_border(focused))
@@ -159,29 +170,16 @@ fn field_widget(f: &mut Frame, area: Rect, label: &str, value: &str, focused: bo
         .title_style(if focused { MOCHA.focus() } else { MOCHA.muted() });
     let inner = block.inner(area);
     f.render_widget(block, area);
-    if multiline {
-        let mut lines: Vec<Line> = value
-            .split('\n')
-            .map(|s| Line::from(Span::styled(s.to_string(), MOCHA.fg())))
-            .collect();
-        if focused {
-            if let Some(last) = lines.last_mut() {
-                last.spans.push(Span::styled("█", Style::default().fg(MOCHA.peach)));
-            } else {
-                lines.push(Line::from(Span::styled("█", Style::default().fg(MOCHA.peach))));
-            }
-        }
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-    } else {
-        let mut line = vec![Span::styled(value.to_string(), MOCHA.fg())];
-        if focused {
-            line.push(Span::styled("█", Style::default().fg(MOCHA.peach)));
-        }
-        f.render_widget(Paragraph::new(Line::from(line)).wrap(Wrap { trim: false }), inner);
-    }
+    let lines = value.render(focused, MOCHA.fg());
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 pub async fn handle_key(app: &mut App, k: KeyEvent) -> Result<()> {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && matches!(k.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+        submit(app).await?;
+        return Ok(());
+    }
     let Some(s) = app.new_pr.as_mut() else {
         app.overlay = Overlay::None;
         return Ok(());
@@ -196,35 +194,50 @@ pub async fn handle_key(app: &mut App, k: KeyEvent) -> Result<()> {
         KeyCode::Enter => {
             let shift = k.modifiers.contains(KeyModifiers::SHIFT);
             match s.field {
-                NewPrField::Body if !shift => s.body.push('\n'),
+                NewPrField::Body if !shift => s.body.insert('\n'),
                 _ => submit(app).await?,
             }
         }
         KeyCode::Char(' ') if matches!(s.field, NewPrField::Draft) => {
             s.draft = !s.draft;
         }
-        KeyCode::Char(c) => match s.field {
-            NewPrField::Title => s.title.push(c),
-            NewPrField::Head => s.head.push(c),
-            NewPrField::Base => s.base.push(c),
-            NewPrField::Body => s.body.push(c),
-            _ => {}
-        },
-        KeyCode::Backspace => match s.field {
-            NewPrField::Title => {
-                s.title.pop();
+        KeyCode::Left => {
+            if let Some(e) = s.current_edit() {
+                e.left();
             }
-            NewPrField::Head => {
-                s.head.pop();
+        }
+        KeyCode::Right => {
+            if let Some(e) = s.current_edit() {
+                e.right();
             }
-            NewPrField::Base => {
-                s.base.pop();
+        }
+        KeyCode::Up if matches!(s.field, NewPrField::Body) => s.body.up(),
+        KeyCode::Down if matches!(s.field, NewPrField::Body) => s.body.down(),
+        KeyCode::Home => {
+            if let Some(e) = s.current_edit() {
+                e.home();
             }
-            NewPrField::Body => {
-                s.body.pop();
+        }
+        KeyCode::End => {
+            if let Some(e) = s.current_edit() {
+                e.end();
             }
-            _ => {}
-        },
+        }
+        KeyCode::Char(c) => {
+            if let Some(e) = s.current_edit() {
+                e.insert(c);
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(e) = s.current_edit() {
+                e.backspace();
+            }
+        }
+        KeyCode::Delete => {
+            if let Some(e) = s.current_edit() {
+                e.delete();
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -243,10 +256,10 @@ async fn submit(app: &mut App) -> Result<()> {
         .create_pr(
             &s.repo.owner,
             &s.repo.name,
-            &s.title,
-            &s.head,
-            &s.base,
-            &s.body,
+            s.title.as_str(),
+            s.head.as_str(),
+            s.base.as_str(),
+            s.body.as_str(),
             s.draft,
         )
         .await
@@ -260,6 +273,7 @@ async fn submit(app: &mut App) -> Result<()> {
                     repo_id: s.repo.id,
                     owner: s.repo.owner.clone(),
                     name: s.repo.name.clone(),
+                    include_closed: app.show_closed,
                 })
                 .await;
         }

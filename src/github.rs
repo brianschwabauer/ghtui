@@ -133,27 +133,39 @@ impl Github {
         Ok(out)
     }
 
-    pub async fn list_prs(&self, owner: &str, name: &str) -> Result<Vec<PullRequest>> {
-        let query = r#"
-        query($owner: String!, $name: String!) {
-            repository(owner: $owner, name: $name) {
-                pullRequests(first: 50, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
-                    nodes {
-                        databaseId number title isDraft
-                        author { login }
+    pub async fn list_prs(
+        &self,
+        owner: &str,
+        name: &str,
+        include_closed: bool,
+    ) -> Result<Vec<PullRequest>> {
+        let states = if include_closed {
+            "[OPEN, CLOSED, MERGED]"
+        } else {
+            "[OPEN]"
+        };
+        let query = format!(
+            r#"
+        query($owner: String!, $name: String!) {{
+            repository(owner: $owner, name: $name) {{
+                pullRequests(first: 50, states: {states}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+                    nodes {{
+                        databaseId number title isDraft state
+                        author {{ login }}
                         headRefName baseRefName
                         mergeable updatedAt
                         body
                         additions deletions changedFiles
-                        comments { totalCount }
+                        comments {{ totalCount }}
                         reviewDecision
-                        commits(last: 1) {
-                            nodes { commit { statusCheckRollup { state } } }
-                        }
-                    }
-                }
-            }
-        }"#;
+                        commits(last: 1) {{
+                            nodes {{ commit {{ statusCheckRollup {{ state }} }} }}
+                        }}
+                    }}
+                }}
+            }}
+        }}"#
+        );
         let body = json!({
             "query": query,
             "variables": { "owner": owner, "name": name }
@@ -174,28 +186,35 @@ impl Github {
         Ok(out)
     }
 
-    pub async fn list_all_open_prs(&self) -> Result<Vec<PullRequest>> {
-        let query = r#"
-        query {
-            viewer {
-                pullRequests(first: 100, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
-                    nodes {
-                        databaseId number title isDraft
-                        author { login }
+    pub async fn list_all_prs_for_viewer(&self, include_closed: bool) -> Result<Vec<PullRequest>> {
+        let states = if include_closed {
+            "[OPEN, CLOSED, MERGED]"
+        } else {
+            "[OPEN]"
+        };
+        let query = format!(
+            r#"
+        query {{
+            viewer {{
+                pullRequests(first: 100, states: {states}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+                    nodes {{
+                        databaseId number title isDraft state
+                        author {{ login }}
                         headRefName baseRefName
                         mergeable updatedAt
                         body
                         additions deletions changedFiles
-                        comments { totalCount }
+                        comments {{ totalCount }}
                         reviewDecision
-                        repository { nameWithOwner databaseId }
-                        commits(last: 1) {
-                            nodes { commit { statusCheckRollup { state } } }
-                        }
-                    }
-                }
-            }
-        }"#;
+                        repository {{ nameWithOwner databaseId }}
+                        commits(last: 1) {{
+                            nodes {{ commit {{ statusCheckRollup {{ state }} }} }}
+                        }}
+                    }}
+                }}
+            }}
+        }}"#
+        );
         let body = json!({ "query": query });
         let resp: Value = self.octo.graphql(&body).await?;
         let nodes = resp
@@ -221,21 +240,33 @@ impl Github {
         Ok(out)
     }
 
-    pub async fn list_issues(&self, owner: &str, name: &str) -> Result<Vec<Issue>> {
-        let query = r#"
-        query($owner: String!, $name: String!) {
-            repository(owner: $owner, name: $name) {
-                issues(first: 50, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
-                    nodes {
-                        databaseId number title body
-                        author { login }
+    pub async fn list_issues(
+        &self,
+        owner: &str,
+        name: &str,
+        include_closed: bool,
+    ) -> Result<Vec<Issue>> {
+        let states = if include_closed {
+            "[OPEN, CLOSED]"
+        } else {
+            "[OPEN]"
+        };
+        let query = format!(
+            r#"
+        query($owner: String!, $name: String!) {{
+            repository(owner: $owner, name: $name) {{
+                issues(first: 50, states: {states}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+                    nodes {{
+                        databaseId number title body state
+                        author {{ login }}
                         updatedAt
-                        comments { totalCount }
-                        labels(first: 10) { nodes { name } }
-                    }
-                }
-            }
-        }"#;
+                        comments {{ totalCount }}
+                        labels(first: 10) {{ nodes {{ name }} }}
+                    }}
+                }}
+            }}
+        }}"#
+        );
         let body = json!({
             "query": query,
             "variables": { "owner": owner, "name": name }
@@ -562,6 +593,11 @@ fn parse_pr_node(n: &Value, repo_full: &str, repo_id: i64) -> Option<PullRequest
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let ci_state = CiState::from_str(ci_str);
+    let state = n
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("OPEN")
+        .to_lowercase();
     Some(PullRequest {
         id,
         repo_id,
@@ -569,7 +605,7 @@ fn parse_pr_node(n: &Value, repo_full: &str, repo_id: i64) -> Option<PullRequest
         number,
         title,
         author,
-        state: "open".into(),
+        state,
         draft,
         mergeable,
         ci_state,
@@ -609,6 +645,11 @@ fn parse_issue_node(n: &Value, repo_full: &str) -> Option<Issue> {
                 .collect()
         })
         .unwrap_or_default();
+    let state = n
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("OPEN")
+        .to_lowercase();
     Some(Issue {
         id,
         repo_id: 0,
@@ -616,7 +657,7 @@ fn parse_issue_node(n: &Value, repo_full: &str) -> Option<Issue> {
         number,
         title,
         author,
-        state: "open".into(),
+        state,
         labels,
         comments_count,
         updated_at,

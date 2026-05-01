@@ -94,7 +94,13 @@ impl Target {
 #[derive(Debug, Clone)]
 pub enum ConfirmKind {
     Merge { pr: PullRequest, method: MergeMethodChoice },
-    Close(Target),
+    Close { target: Target, choice: ConfirmChoice },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmChoice {
+    Yes,
+    No,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +222,8 @@ pub struct App {
 
     pub overlay: Overlay,
     pub help_filter: String,
+    pub help_scroll: u16,
+    pub help_max_scroll: std::cell::Cell<u16>,
     pub palette_query: String,
     pub palette_idx: usize,
     pub search_query: String,
@@ -229,6 +237,7 @@ pub struct App {
     pub should_quit: bool,
     pub pending_suspend: Option<SuspendCommand>,
     pub cd_file: Option<std::path::PathBuf>,
+    pub show_closed: bool,
 }
 
 pub struct SuspendCommand {
@@ -270,6 +279,8 @@ impl App {
             status_message: None,
             overlay: Overlay::None,
             help_filter: String::new(),
+            help_scroll: 0,
+            help_max_scroll: std::cell::Cell::new(0),
             palette_query: String::new(),
             palette_idx: 0,
             search_query: String::new(),
@@ -281,6 +292,7 @@ impl App {
             should_quit: false,
             pending_suspend: None,
             cd_file,
+            show_closed: false,
         })
     }
 
@@ -436,8 +448,9 @@ impl App {
 
     pub async fn request_view_data(&mut self) -> Result<()> {
         let tab = self.tab();
+        let inc = self.show_closed;
         if tab.is_all_view() {
-            let _ = self.sync_tx.send(SyncRequest::RefreshAllPrs).await;
+            let _ = self.sync_tx.send(SyncRequest::RefreshAllPrs { include_closed: inc }).await;
             return Ok(());
         }
         if let Some(repo) = tab.current_repo() {
@@ -450,6 +463,7 @@ impl App {
                             repo_id: r.id,
                             owner: r.owner.clone(),
                             name: r.name.clone(),
+                            include_closed: inc,
                         })
                         .await;
                 }
@@ -460,6 +474,7 @@ impl App {
                             repo_id: r.id,
                             owner: r.owner.clone(),
                             name: r.name.clone(),
+                            include_closed: inc,
                         })
                         .await;
                 }
@@ -573,6 +588,7 @@ impl App {
             (KeyCode::Char('y'), _) => self.yank_url(),
             (KeyCode::Char('s'), _) if self.tab().pane == Pane::Repos => self.toggle_star().await?,
             (KeyCode::Char(','), _) if self.tab().pane == Pane::Repos => self.toggle_pin().await?,
+            (KeyCode::Char('.'), _) => self.toggle_show_closed().await?,
             (KeyCode::Char('c'), _) if self.tab().pane == Pane::Repos => {
                 if self.key_buffer == "c" {
                     self.print_cd_path();
@@ -618,7 +634,7 @@ impl App {
             }
             (KeyCode::Char('D'), _) if self.tab().pane == Pane::Middle => {
                 if let Some(t) = self.target_any() {
-                    self.overlay = Overlay::Confirm(ConfirmKind::Close(t));
+                    self.overlay = Overlay::Confirm(ConfirmKind::Close { target: t, choice: ConfirmChoice::Yes });
                 }
             }
             (KeyCode::Char('r'), _) if self.tab().pane == Pane::Middle => {
@@ -693,7 +709,7 @@ impl App {
             }
             (KeyCode::Char('D'), _) | (KeyCode::Char('C'), _) => {
                 if let Some(t) = self.target_any() {
-                    self.overlay = Overlay::Confirm(ConfirmKind::Close(t));
+                    self.overlay = Overlay::Confirm(ConfirmKind::Close { target: t, choice: ConfirmChoice::Yes });
                 }
             }
             _ => {}
@@ -704,15 +720,45 @@ impl App {
     async fn handle_overlay_key(&mut self, k: KeyEvent) -> Result<()> {
         match self.overlay.clone() {
             Overlay::Help => match (k.code, k.modifiers) {
-                (KeyCode::Esc, _) | (KeyCode::Char('q'), _) | (KeyCode::Char('?'), _) | (KeyCode::Char('~'), _) => {
+                (KeyCode::Esc, _) | (KeyCode::Char('?'), _) | (KeyCode::Char('~'), _) => {
                     self.overlay = Overlay::None;
                     self.help_filter.clear();
+                    self.help_scroll = 0;
                 }
+                (KeyCode::Down, _) => {
+                    let max = self.help_max_scroll.get();
+                    self.help_scroll = self.help_scroll.saturating_add(1).min(max);
+                }
+                (KeyCode::Up, _) => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1);
+                }
+                (KeyCode::PageDown, _) => {
+                    let max = self.help_max_scroll.get();
+                    let cur = self.help_scroll;
+                    self.help_scroll = if cur == max {
+                        0
+                    } else {
+                        cur.saturating_add(PAGE_JUMP as u16).min(max)
+                    };
+                }
+                (KeyCode::PageUp, _) => {
+                    let max = self.help_max_scroll.get();
+                    let cur = self.help_scroll;
+                    self.help_scroll = if cur == 0 {
+                        max
+                    } else {
+                        cur.saturating_sub(PAGE_JUMP as u16)
+                    };
+                }
+                (KeyCode::Home, _) => self.help_scroll = 0,
+                (KeyCode::End, _) => self.help_scroll = self.help_max_scroll.get(),
                 (KeyCode::Backspace, _) => {
                     self.help_filter.pop();
+                    self.help_scroll = 0;
                 }
                 (KeyCode::Char(c), _) => {
                     self.help_filter.push(c);
+                    self.help_scroll = 0;
                 }
                 _ => {}
             },
@@ -775,29 +821,76 @@ impl App {
 
     async fn handle_confirm_key(&mut self, k: KeyEvent, kind: ConfirmKind) -> Result<()> {
         match k.code {
-            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
-                self.overlay = Overlay::None;
-            }
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+            KeyCode::Esc => self.overlay = Overlay::None,
+            KeyCode::Char('n') | KeyCode::Char('N') => self.overlay = Overlay::None,
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
                 self.overlay = Overlay::None;
                 match kind {
                     ConfirmKind::Merge { pr, method } => self.do_merge(&pr, method).await?,
-                    ConfirmKind::Close(t) => self.do_close(&t).await?,
+                    ConfirmKind::Close { target, .. } => self.do_close(&target).await?,
+                }
+            }
+            KeyCode::Enter => {
+                match kind {
+                    ConfirmKind::Merge { pr, method } => {
+                        self.overlay = Overlay::None;
+                        self.do_merge(&pr, method).await?;
+                    }
+                    ConfirmKind::Close { target, choice } => {
+                        self.overlay = Overlay::None;
+                        if matches!(choice, ConfirmChoice::Yes) {
+                            self.do_close(&target).await?;
+                        }
+                    }
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                if let ConfirmKind::Close { target, .. } = kind {
+                    self.overlay = Overlay::Confirm(ConfirmKind::Close {
+                        target,
+                        choice: ConfirmChoice::Yes,
+                    });
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                if let ConfirmKind::Close { target, .. } = kind {
+                    self.overlay = Overlay::Confirm(ConfirmKind::Close {
+                        target,
+                        choice: ConfirmChoice::No,
+                    });
+                }
+            }
+            KeyCode::Tab => {
+                if let ConfirmKind::Close { target, choice } = kind {
+                    let next = match choice {
+                        ConfirmChoice::Yes => ConfirmChoice::No,
+                        ConfirmChoice::No => ConfirmChoice::Yes,
+                    };
+                    self.overlay = Overlay::Confirm(ConfirmKind::Close { target, choice: next });
                 }
             }
             KeyCode::Char('s') => {
                 if let ConfirmKind::Merge { pr, .. } = kind {
-                    self.overlay = Overlay::Confirm(ConfirmKind::Merge { pr, method: MergeMethodChoice::Squash });
+                    self.overlay = Overlay::Confirm(ConfirmKind::Merge {
+                        pr,
+                        method: MergeMethodChoice::Squash,
+                    });
                 }
             }
             KeyCode::Char('m') => {
                 if let ConfirmKind::Merge { pr, .. } = kind {
-                    self.overlay = Overlay::Confirm(ConfirmKind::Merge { pr, method: MergeMethodChoice::Merge });
+                    self.overlay = Overlay::Confirm(ConfirmKind::Merge {
+                        pr,
+                        method: MergeMethodChoice::Merge,
+                    });
                 }
             }
             KeyCode::Char('r') => {
                 if let ConfirmKind::Merge { pr, .. } = kind {
-                    self.overlay = Overlay::Confirm(ConfirmKind::Merge { pr, method: MergeMethodChoice::Rebase });
+                    self.overlay = Overlay::Confirm(ConfirmKind::Merge {
+                        pr,
+                        method: MergeMethodChoice::Rebase,
+                    });
                 }
             }
             _ => {}
@@ -1077,8 +1170,9 @@ impl App {
     }
 
     async fn schedule_prefetch(&mut self) {
+        let inc = self.show_closed;
         if self.tab().is_all_view() {
-            let _ = self.sync_tx.send(SyncRequest::RefreshAllPrs).await;
+            let _ = self.sync_tx.send(SyncRequest::RefreshAllPrs { include_closed: inc }).await;
             return;
         }
         let view = self.tab().view;
@@ -1090,11 +1184,13 @@ impl App {
                 repo_id: repo.id,
                 owner: repo.owner.clone(),
                 name: repo.name.clone(),
+                include_closed: inc,
             },
             RepoView::Issues => SyncRequest::RefreshIssues {
                 repo_id: repo.id,
                 owner: repo.owner.clone(),
                 name: repo.name.clone(),
+                include_closed: inc,
             },
             RepoView::Readme => SyncRequest::RefreshReadme {
                 repo_id: repo.id,
@@ -1167,6 +1263,22 @@ impl App {
                 RepoView::Readme => self.tab().current_repo().map(|r| r.html_url()),
             },
         }
+    }
+
+    async fn toggle_show_closed(&mut self) -> Result<()> {
+        self.show_closed = !self.show_closed;
+        self.flash(if self.show_closed {
+            "showing closed"
+        } else {
+            "hiding closed"
+        });
+        self.request_view_data().await?;
+        let inc = self.show_closed;
+        let _ = self
+            .sync_tx
+            .send(SyncRequest::RefreshAllPrs { include_closed: inc })
+            .await;
+        Ok(())
     }
 
     async fn toggle_pin(&mut self) -> Result<()> {
@@ -1258,9 +1370,10 @@ impl App {
         self.gh.merge_pr(&owner, &name, number, method.to_method()).await?;
         self.flash(&format!("merged #{} ({})", pr.number, method.label()));
         self.tab_mut().detail = None;
+        let inc = self.show_closed;
         let _ = self
             .sync_tx
-            .send(SyncRequest::RefreshPrs { repo_id: pr.repo_id, owner, name })
+            .send(SyncRequest::RefreshPrs { repo_id: pr.repo_id, owner, name, include_closed: inc })
             .await;
         Ok(())
     }
@@ -1319,11 +1432,12 @@ impl App {
             .update_title(t.kind_path(), &owner, &name, number, title)
             .await?;
         self.flash(&format!("renamed #{}", t.number()));
+        let inc = self.show_closed;
         match t {
             Target::Pr(pr) => {
                 let _ = self
                     .sync_tx
-                    .send(SyncRequest::RefreshPrs { repo_id: pr.repo_id, owner, name })
+                    .send(SyncRequest::RefreshPrs { repo_id: pr.repo_id, owner, name, include_closed: inc })
                     .await;
             }
             Target::Issue(_) => {
@@ -1334,6 +1448,7 @@ impl App {
                             repo_id: repo.id,
                             owner,
                             name,
+                            include_closed: inc,
                         })
                         .await;
                 }

@@ -10,6 +10,7 @@ pub mod preview;
 pub mod repo_list;
 pub mod status_bar;
 pub mod tabs_bar;
+pub mod text_edit;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;

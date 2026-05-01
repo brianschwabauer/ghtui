@@ -207,8 +207,8 @@ impl Cache {
                     ci_state, review_state, head_ref, base_ref,
                     additions, deletions, changed_files, comments_count, updated_at, body
              FROM pull_requests
-             WHERE repo_id = ?1 AND state = 'open'
-             ORDER BY updated_at DESC",
+             WHERE repo_id = ?1
+             ORDER BY (state='open') DESC, updated_at DESC",
         )?;
         let rows = stmt.query_map(params![repo_id], |r| pr_from_row(r, &full_name))?;
         let mut out = Vec::new();
@@ -227,8 +227,8 @@ impl Cache {
                     r.owner, r.name
              FROM pull_requests p
              JOIN repos r ON r.id = p.repo_id
-             WHERE p.state = 'open' AND r.section IN ('active', 'org')
-             ORDER BY p.updated_at DESC",
+             WHERE r.section IN ('active', 'org')
+             ORDER BY (p.state='open') DESC, p.updated_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             let owner: String = row.get(18)?;
@@ -255,15 +255,23 @@ impl Cache {
         Ok(())
     }
 
-    pub async fn upsert_prs(&self, repo_id: i64, prs: &[PullRequest]) -> Result<()> {
+    pub async fn upsert_prs(
+        &self,
+        repo_id: i64,
+        prs: &[PullRequest],
+        include_closed: bool,
+    ) -> Result<()> {
         let mut conn = self.inner.lock().await;
         let tx = conn.transaction()?;
         let keep: std::collections::HashSet<i64> = prs.iter().map(|p| p.id).collect();
         let mut to_delete: Vec<i64> = Vec::new();
         {
-            let mut stmt = tx.prepare(
-                "SELECT id FROM pull_requests WHERE repo_id = ?1 AND state = 'open'",
-            )?;
+            let sql = if include_closed {
+                "SELECT id FROM pull_requests WHERE repo_id = ?1"
+            } else {
+                "SELECT id FROM pull_requests WHERE repo_id = ?1 AND state = 'open'"
+            };
+            let mut stmt = tx.prepare(sql)?;
             let rows = stmt.query_map(params![repo_id], |r| r.get::<_, i64>(0))?;
             for row in rows {
                 let id = row?;
@@ -338,8 +346,8 @@ impl Cache {
         let mut stmt = conn.prepare(
             "SELECT id, repo_id, number, title, author, state, labels, comments_count, updated_at, body
              FROM issues
-             WHERE repo_id = ?1 AND state = 'open'
-             ORDER BY updated_at DESC",
+             WHERE repo_id = ?1
+             ORDER BY (state='open') DESC, updated_at DESC",
         )?;
         let rows = stmt.query_map(params![repo_id], |r| issue_from_row(r, &full_name))?;
         let mut out = Vec::new();
@@ -349,15 +357,23 @@ impl Cache {
         Ok(out)
     }
 
-    pub async fn upsert_issues(&self, repo_id: i64, issues: &[Issue]) -> Result<()> {
+    pub async fn upsert_issues(
+        &self,
+        repo_id: i64,
+        issues: &[Issue],
+        include_closed: bool,
+    ) -> Result<()> {
         let mut conn = self.inner.lock().await;
         let tx = conn.transaction()?;
         let keep: std::collections::HashSet<i64> = issues.iter().map(|i| i.id).collect();
         let mut to_delete: Vec<i64> = Vec::new();
         {
-            let mut stmt = tx.prepare(
-                "SELECT id FROM issues WHERE repo_id = ?1 AND state = 'open'",
-            )?;
+            let sql = if include_closed {
+                "SELECT id FROM issues WHERE repo_id = ?1"
+            } else {
+                "SELECT id FROM issues WHERE repo_id = ?1 AND state = 'open'"
+            };
+            let mut stmt = tx.prepare(sql)?;
             let rows = stmt.query_map(params![repo_id], |r| r.get::<_, i64>(0))?;
             for row in rows {
                 let id = row?;

@@ -46,9 +46,26 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub fn octocrab_message(e: &octocrab::Error) -> String {
     if let octocrab::Error::GitHub { source, .. } = e {
-        let msg = source.message.trim();
-        if !msg.is_empty() {
-            return format!("github: {}", msg);
+        let mut parts: Vec<String> = Vec::new();
+        let head = source.message.trim();
+        if !head.is_empty() {
+            parts.push(head.to_string());
+        }
+        if let Some(errors) = &source.errors {
+            for err in errors {
+                if let Some(m) = err.get("message").and_then(|v| v.as_str()) {
+                    parts.push(m.to_string());
+                    continue;
+                }
+                let field = err.get("field").and_then(|v| v.as_str()).unwrap_or("");
+                let code = err.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                if !field.is_empty() || !code.is_empty() {
+                    parts.push(format!("{} {}", field, code).trim().to_string());
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return format!("github: {}", parts.join(" — "));
         }
     }
     format!("github: {}", e)

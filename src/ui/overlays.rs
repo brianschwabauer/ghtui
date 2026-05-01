@@ -29,7 +29,7 @@ pub fn render_help(f: &mut Frame, app: &App, area: Rect) {
 
     let filter = if app.help_filter.is_empty() {
         Line::from(Span::styled(
-            "  type to filter — Esc to close",
+            "  type to filter · ↑↓ PgUp/PgDn scroll · Esc to close",
             MOCHA.dim(),
         ))
     } else {
@@ -66,7 +66,18 @@ pub fn render_help(f: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(""));
         }
     }
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), split[1]);
+
+    let total = lines.len() as u16;
+    let visible = split[1].height.saturating_sub(1);
+    let max_scroll = total.saturating_sub(visible);
+    app.help_max_scroll.set(max_scroll);
+    let scroll = app.help_scroll.min(max_scroll);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        split[1],
+    );
 }
 
 pub fn render_palette(f: &mut Frame, app: &App, area: Rect) {
@@ -152,8 +163,8 @@ pub fn render_confirm(f: &mut Frame, _app: &App, area: Rect, kind: &ConfirmKind)
     f.render_widget(Clear, popup);
     let title = match kind {
         ConfirmKind::Merge { .. } => " Merge PR ",
-        ConfirmKind::Close(crate::app::Target::Pr(_)) => " Close PR ",
-        ConfirmKind::Close(crate::app::Target::Issue(_)) => " Close issue ",
+        ConfirmKind::Close { target: crate::app::Target::Pr(_), .. } => " Close PR ",
+        ConfirmKind::Close { target: crate::app::Target::Issue(_), .. } => " Close issue ",
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -198,14 +209,37 @@ pub fn render_confirm(f: &mut Frame, _app: &App, area: Rect, kind: &ConfirmKind)
             )));
             lines
         }
-        ConfirmKind::Close(t) => vec![
-            Line::from(Span::styled(
-                format!("Close #{} — {}", t.number(), t.title()),
-                MOCHA.fg(),
-            )),
-            Line::from(""),
-            Line::from(Span::styled("[y] yes    [n] no", MOCHA.dim())),
-        ],
+        ConfirmKind::Close { target, choice } => {
+            let yes_focus = matches!(choice, crate::app::ConfirmChoice::Yes);
+            let yes_style = if yes_focus {
+                Style::default().bg(MOCHA.red).fg(MOCHA.crust).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(MOCHA.subtext0)
+            };
+            let no_style = if !yes_focus {
+                Style::default().bg(MOCHA.surface1).fg(MOCHA.text).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(MOCHA.subtext0)
+            };
+            vec![
+                Line::from(Span::styled(
+                    format!("Close #{} — {}", target.number(), target.title()),
+                    MOCHA.fg(),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(" Yes ", yes_style),
+                    Span::raw("    "),
+                    Span::styled(" No ", no_style),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "← → switch · Enter chooses · y always confirms · n / Esc cancels",
+                    MOCHA.dim(),
+                )),
+            ]
+        }
     };
     f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), inner);
 }

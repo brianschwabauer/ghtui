@@ -75,6 +75,17 @@ fn render_pr_list(
     loaded: bool,
 ) {
     let filtered = app.filtered_pr_indices();
+    let visible_idxs: Vec<usize> = filtered
+        .iter()
+        .copied()
+        .filter(|&i| {
+            if let Some(p) = prs.get(i) {
+                app.show_closed || p.state.eq_ignore_ascii_case("open")
+            } else {
+                false
+            }
+        })
+        .collect();
     if prs.is_empty() {
         let msg = if loaded {
             "no open pull requests"
@@ -84,18 +95,19 @@ fn render_pr_list(
         f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), area);
         return;
     }
-    if filtered.is_empty() {
+    if visible_idxs.is_empty() {
         f.render_widget(
             Paragraph::new(Text::from("no matches").style(MOCHA.dim())),
             area,
         );
         return;
     }
-    let items: Vec<ListItem> = filtered
+    let items: Vec<ListItem> = visible_idxs
         .iter()
         .filter_map(|&i| prs.get(i))
         .map(|p| pr_item(p, show_repo))
         .collect();
+    let filtered = visible_idxs;
     let mut state = ListState::default();
     let pos = filtered.iter().position(|&i| i == idx).unwrap_or(0);
     state.select(Some(pos.min(filtered.len().saturating_sub(1))));
@@ -106,16 +118,27 @@ fn render_pr_list(
 }
 
 fn pr_item(p: &PullRequest, show_repo: bool) -> ListItem<'static> {
+    let is_open = p.state.eq_ignore_ascii_case("open");
+    let title_style = if is_open {
+        Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(MOCHA.overlay1)
+    };
     let mut top: Vec<Span> = Vec::new();
     top.push(Span::styled(format!("#{:<5}", p.number), Style::default().fg(MOCHA.overlay1)));
     top.push(Span::raw(" "));
-    top.push(Span::styled(
-        truncate(&p.title, 70),
-        Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD),
-    ));
+    top.push(Span::styled(truncate(&p.title, 70), title_style));
     if p.draft {
         top.push(Span::raw(" "));
         top.push(Span::styled("[D]", Style::default().fg(MOCHA.overlay1)));
+    }
+    if !is_open {
+        let (label, color) = if p.state.eq_ignore_ascii_case("merged") {
+            (" [merged] ", MOCHA.mauve)
+        } else {
+            (" [closed] ", MOCHA.red)
+        };
+        top.push(Span::styled(label, Style::default().fg(color)));
     }
 
     let mut meta: Vec<Span> = Vec::new();
@@ -161,23 +184,35 @@ pub fn review_badge(s: ReviewState) -> Span<'static> {
 fn render_issue_list(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
     let issues = &app.tab().issues;
     let filtered = app.filtered_issue_indices();
+    let visible_idxs: Vec<usize> = filtered
+        .iter()
+        .copied()
+        .filter(|&i| {
+            if let Some(it) = issues.get(i) {
+                app.show_closed || it.state.eq_ignore_ascii_case("open")
+            } else {
+                false
+            }
+        })
+        .collect();
     if issues.is_empty() {
         let msg = if loaded { "no open issues" } else { "Loading issues…" };
         f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), area);
         return;
     }
-    if filtered.is_empty() {
+    if visible_idxs.is_empty() {
         f.render_widget(
             Paragraph::new(Text::from("no matches").style(MOCHA.dim())),
             area,
         );
         return;
     }
-    let items: Vec<ListItem> = filtered
+    let items: Vec<ListItem> = visible_idxs
         .iter()
         .filter_map(|&i| issues.get(i))
         .map(issue_item)
         .collect();
+    let filtered = visible_idxs;
     let mut state = ListState::default();
     let pos = filtered.iter().position(|&i| i == app.tab().issue_idx).unwrap_or(0);
     state.select(Some(pos.min(filtered.len().saturating_sub(1))));
@@ -188,14 +223,23 @@ fn render_issue_list(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
 }
 
 fn issue_item(i: &Issue) -> ListItem<'static> {
+    let is_open = i.state.eq_ignore_ascii_case("open");
+    let title_style = if is_open {
+        Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(MOCHA.overlay1)
+    };
     let mut top: Vec<Span> = vec![
         Span::styled(format!("#{:<5}", i.number), Style::default().fg(MOCHA.overlay1)),
         Span::raw(" "),
-        Span::styled(
-            truncate(&i.title, 70),
-            Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(truncate(&i.title, 70), title_style),
     ];
+    if !is_open {
+        top.push(Span::styled(
+            " [closed] ",
+            Style::default().fg(MOCHA.red),
+        ));
+    }
     let mut shown = 0;
     for label in &i.labels {
         if shown >= 3 {

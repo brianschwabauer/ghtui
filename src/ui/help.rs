@@ -19,6 +19,7 @@ pub const GROUPS: &[Group<'static>] = &[
             ("1–9", "switch tab"),
             ("x", "close tab"),
             ("R", "hard refresh"),
+            (".", "show / hide closed PRs and issues"),
             ("~  ?", "this help"),
             ("q  Ctrl+C", "quit"),
         ],
