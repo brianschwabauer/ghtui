@@ -70,15 +70,49 @@ pub fn render_pr(
     append_comments(&mut lines, comments, comments_loaded);
 
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "[m] merge   [a] approve   [A] request changes   [c] comment   [d] diff   [o] open   [y] yank   [q] back",
-        MOCHA.dim(),
-    )));
+    lines.push(Line::from(Span::styled(pr_action_hint(pr), MOCHA.dim())));
 
     let (scroll, max) = clamp_scroll(app.tab().detail_scroll, &lines, area.height);
     app.tab().detail_max_scroll.set(max);
     let p = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0));
     f.render_widget(p, area);
+}
+
+fn pr_action_hint(pr: &PullRequest) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if crate::app::is_open(&pr.state) {
+        parts.extend([
+            "[m] merge",
+            "[a] approve",
+            "[A] request changes",
+            "[c] comment",
+            "[d] diff",
+            "[r] rename",
+            "[D] close",
+        ]);
+    } else if crate::app::is_closed_not_merged(&pr.state) {
+        parts.extend([
+            "[U] reopen",
+            "[c] comment",
+            "[d] diff",
+            "[r] rename",
+        ]);
+    } else {
+        parts.extend(["[c] comment", "[d] diff"]);
+    }
+    parts.extend(["[o] open", "[y] yank", "[q] back"]);
+    parts.join("   ")
+}
+
+fn issue_action_hint(is: &Issue) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if crate::app::is_open(&is.state) {
+        parts.extend(["[c] comment", "[r] rename", "[D] close"]);
+    } else {
+        parts.extend(["[U] reopen", "[c] comment", "[r] rename"]);
+    }
+    parts.extend(["[o] open", "[y] yank", "[q] back"]);
+    parts.join("   ")
 }
 
 pub fn render_issue(
@@ -121,10 +155,7 @@ pub fn render_issue(
     append_comments(&mut lines, comments, comments_loaded);
 
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "[c] comment   [C] close   [o] open   [y] yank   [q] back",
-        MOCHA.dim(),
-    )));
+    lines.push(Line::from(Span::styled(issue_action_hint(is), MOCHA.dim())));
 
     let (scroll, max) = clamp_scroll(app.tab().detail_scroll, &lines, area.height);
     app.tab().detail_max_scroll.set(max);

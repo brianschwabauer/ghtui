@@ -405,6 +405,20 @@ impl Github {
         Ok(())
     }
 
+    pub async fn reopen_pr(&self, owner: &str, name: &str, number: u64) -> Result<()> {
+        let route = format!("/repos/{owner}/{name}/pulls/{number}");
+        let body = json!({ "state": "open" });
+        let _: Value = self.octo.patch(route, Some(&body)).await?;
+        Ok(())
+    }
+
+    pub async fn reopen_issue(&self, owner: &str, name: &str, number: u64) -> Result<()> {
+        let route = format!("/repos/{owner}/{name}/issues/{number}");
+        let body = json!({ "state": "open" });
+        let _: Value = self.octo.patch(route, Some(&body)).await?;
+        Ok(())
+    }
+
     pub async fn update_title(
         &self,
         kind: &str,

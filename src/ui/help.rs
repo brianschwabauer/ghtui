@@ -47,13 +47,14 @@ pub const GROUPS: &[Group<'static>] = &[
     Group {
         title: "PRs (middle pane or detail)",
         items: &[
-            ("m", "merge"),
-            ("a", "approve"),
-            ("A", "request changes"),
+            ("m", "merge (open PRs only)"),
+            ("a", "approve (open PRs only)"),
+            ("A", "request changes (open PRs only)"),
             ("c", "comment"),
             ("d", "diff in pager"),
             ("r", "rename title"),
-            ("D", "close PR"),
+            ("D", "close PR (open only)"),
+            ("U", "reopen (closed PRs; merged are read-only)"),
             ("o", "open in browser"),
             ("y", "yank URL"),
             ("q  Esc  h", "back (detail only)"),
@@ -64,7 +65,8 @@ pub const GROUPS: &[Group<'static>] = &[
         items: &[
             ("c", "comment"),
             ("r", "rename title"),
-            ("D", "close issue"),
+            ("D", "close issue (open only)"),
+            ("U", "reopen (closed only)"),
             ("o", "open in browser"),
             ("y", "yank URL"),
         ],

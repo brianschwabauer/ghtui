@@ -610,17 +610,17 @@ impl App {
                 }
             }
             (KeyCode::Char('a'), _) if self.tab().pane == Pane::Middle => {
-                if let Some(pr) = self.target_pr() {
+                if let Some(pr) = self.target_pr().filter(|p| is_open(&p.state)) {
                     self.do_approve(&pr).await?;
                 }
             }
             (KeyCode::Char('A'), _) if self.tab().pane == Pane::Middle => {
-                if let Some(pr) = self.target_pr() {
+                if let Some(pr) = self.target_pr().filter(|p| is_open(&p.state)) {
                     self.start_request_changes(pr);
                 }
             }
             (KeyCode::Char('m'), _) if self.tab().pane == Pane::Middle => {
-                if let Some(pr) = self.target_pr() {
+                if let Some(pr) = self.target_pr().filter(|p| is_open(&p.state)) {
                     self.overlay = Overlay::Confirm(ConfirmKind::Merge {
                         pr,
                         method: MergeMethodChoice::Squash,
@@ -633,8 +633,13 @@ impl App {
                 }
             }
             (KeyCode::Char('D'), _) if self.tab().pane == Pane::Middle => {
-                if let Some(t) = self.target_any() {
+                if let Some(t) = self.target_any().filter(|t| is_open(target_state(t))) {
                     self.overlay = Overlay::Confirm(ConfirmKind::Close { target: t, choice: ConfirmChoice::Yes });
+                }
+            }
+            (KeyCode::Char('U'), _) if self.tab().pane == Pane::Middle => {
+                if let Some(t) = self.target_any().filter(|t| is_closed_not_merged(target_state(t))) {
+                    self.do_reopen(&t).await?;
                 }
             }
             (KeyCode::Char('r'), _) if self.tab().pane == Pane::Middle => {
@@ -675,7 +680,7 @@ impl App {
             (KeyCode::Char('o'), _) => self.open_in_browser(),
             (KeyCode::Char('y'), _) => self.yank_url(),
             (KeyCode::Char('m'), _) => {
-                if let Some(pr) = self.target_pr() {
+                if let Some(pr) = self.target_pr().filter(|p| is_open(&p.state)) {
                     self.overlay = Overlay::Confirm(ConfirmKind::Merge {
                         pr,
                         method: MergeMethodChoice::Squash,
@@ -683,12 +688,12 @@ impl App {
                 }
             }
             (KeyCode::Char('a'), _) => {
-                if let Some(pr) = self.target_pr() {
+                if let Some(pr) = self.target_pr().filter(|p| is_open(&p.state)) {
                     self.do_approve(&pr).await?;
                 }
             }
             (KeyCode::Char('A'), _) => {
-                if let Some(pr) = self.target_pr() {
+                if let Some(pr) = self.target_pr().filter(|p| is_open(&p.state)) {
                     self.start_request_changes(pr);
                 }
             }
@@ -708,8 +713,13 @@ impl App {
                 }
             }
             (KeyCode::Char('D'), _) | (KeyCode::Char('C'), _) => {
-                if let Some(t) = self.target_any() {
+                if let Some(t) = self.target_any().filter(|t| is_open(target_state(t))) {
                     self.overlay = Overlay::Confirm(ConfirmKind::Close { target: t, choice: ConfirmChoice::Yes });
+                }
+            }
+            (KeyCode::Char('U'), _) => {
+                if let Some(t) = self.target_any().filter(|t| is_closed_not_merged(target_state(t))) {
+                    self.do_reopen(&t).await?;
                 }
             }
             _ => {}
@@ -734,21 +744,10 @@ impl App {
                 }
                 (KeyCode::PageDown, _) => {
                     let max = self.help_max_scroll.get();
-                    let cur = self.help_scroll;
-                    self.help_scroll = if cur == max {
-                        0
-                    } else {
-                        cur.saturating_add(PAGE_JUMP as u16).min(max)
-                    };
+                    self.help_scroll = self.help_scroll.saturating_add(PAGE_JUMP as u16).min(max);
                 }
                 (KeyCode::PageUp, _) => {
-                    let max = self.help_max_scroll.get();
-                    let cur = self.help_scroll;
-                    self.help_scroll = if cur == 0 {
-                        max
-                    } else {
-                        cur.saturating_sub(PAGE_JUMP as u16)
-                    };
+                    self.help_scroll = self.help_scroll.saturating_sub(PAGE_JUMP as u16);
                 }
                 (KeyCode::Home, _) => self.help_scroll = 0,
                 (KeyCode::End, _) => self.help_scroll = self.help_max_scroll.get(),
@@ -1457,6 +1456,77 @@ impl App {
         Ok(())
     }
 
+    async fn do_reopen(&mut self, t: &Target) -> Result<()> {
+        let (owner, name, number) = parse_repo(t.full_name(), t.number() as u64);
+        let inc = self.show_closed;
+        match t {
+            Target::Pr(pr) => {
+                self.gh.reopen_pr(&owner, &name, number).await?;
+                let pr_id = pr.id;
+                for tab in self.tabs.iter_mut() {
+                    for p in tab.prs.iter_mut() {
+                        if p.id == pr_id {
+                            p.state = "open".into();
+                        }
+                    }
+                    for p in tab.all_prs.iter_mut() {
+                        if p.id == pr_id {
+                            p.state = "open".into();
+                        }
+                    }
+                }
+                if let Some(d) = self.tab_mut().detail.as_mut() {
+                    if let Some(p) = d.pr.as_mut() {
+                        if p.id == pr_id {
+                            p.state = "open".into();
+                        }
+                    }
+                }
+                self.flash(&format!("reopened PR #{}", pr.number));
+                let _ = self
+                    .sync_tx
+                    .send(SyncRequest::RefreshPrs {
+                        repo_id: pr.repo_id,
+                        owner,
+                        name,
+                        include_closed: inc,
+                    })
+                    .await;
+            }
+            Target::Issue(is) => {
+                self.gh.reopen_issue(&owner, &name, number).await?;
+                let issue_id = is.id;
+                for tab in self.tabs.iter_mut() {
+                    for i in tab.issues.iter_mut() {
+                        if i.id == issue_id {
+                            i.state = "open".into();
+                        }
+                    }
+                }
+                if let Some(d) = self.tab_mut().detail.as_mut() {
+                    if let Some(i) = d.issue.as_mut() {
+                        if i.id == issue_id {
+                            i.state = "open".into();
+                        }
+                    }
+                }
+                self.flash(&format!("reopened issue #{}", is.number));
+                if let Some(repo) = self.tab().current_repo() {
+                    let _ = self
+                        .sync_tx
+                        .send(SyncRequest::RefreshIssues {
+                            repo_id: repo.id,
+                            owner,
+                            name,
+                            include_closed: inc,
+                        })
+                        .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn do_close(&mut self, t: &Target) -> Result<()> {
         let (owner, name, number) = parse_repo(t.full_name(), t.number() as u64);
         match t {
@@ -1560,6 +1630,25 @@ fn parse_repo(full: &str, number: u64) -> (String, String, u64) {
     let owner = it.next().unwrap_or("").to_string();
     let name = it.next().unwrap_or("").to_string();
     (owner, name, number)
+}
+
+pub fn is_open(state: &str) -> bool {
+    state.eq_ignore_ascii_case("open")
+}
+
+pub fn is_closed_not_merged(state: &str) -> bool {
+    state.eq_ignore_ascii_case("closed")
+}
+
+pub fn is_merged(state: &str) -> bool {
+    state.eq_ignore_ascii_case("merged")
+}
+
+pub fn target_state(t: &Target) -> &str {
+    match t {
+        Target::Pr(p) => &p.state,
+        Target::Issue(i) => &i.state,
+    }
 }
 
 pub fn diff_command(owner: &str, name: &str, number: u64) -> String {

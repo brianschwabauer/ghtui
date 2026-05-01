@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS repos (
     is_private INTEGER NOT NULL DEFAULT 0,
     starred INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
+    pinned_at TEXT,
     section TEXT NOT NULL DEFAULT 'active',
     pushed_at TEXT,
     updated_at TEXT,
@@ -132,6 +133,7 @@ impl Cache {
              FROM repos
              ORDER BY
                pinned DESC,
+               pinned_at DESC,
                CASE section WHEN 'active' THEN 0 WHEN 'org' THEN 1 WHEN 'starred' THEN 2 ELSE 3 END,
                score DESC,
                lower(owner||'/'||name) ASC",
@@ -146,10 +148,17 @@ impl Cache {
 
     pub async fn set_pinned(&self, repo_id: i64, pinned: bool) -> Result<()> {
         let conn = self.inner.lock().await;
-        conn.execute(
-            "UPDATE repos SET pinned = ?1 WHERE id = ?2",
-            params![pinned as i64, repo_id],
-        )?;
+        if pinned {
+            conn.execute(
+                "UPDATE repos SET pinned = 1, pinned_at = ?1 WHERE id = ?2",
+                params![Utc::now().to_rfc3339(), repo_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE repos SET pinned = 0, pinned_at = NULL WHERE id = ?1",
+                params![repo_id],
+            )?;
+        }
         Ok(())
     }
 
@@ -473,6 +482,7 @@ fn run_migrations(conn: &Connection) -> Result<()> {
         "ALTER TABLE repos ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    let _ = conn.execute("ALTER TABLE repos ADD COLUMN pinned_at TEXT", []);
     Ok(())
 }
 

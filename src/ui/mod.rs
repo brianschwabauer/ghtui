@@ -41,8 +41,10 @@ pub fn render(f: &mut Frame, app: &App) {
         area,
     );
 
-    let left_width = repo_pane_width(app);
-    let show_preview = !(app.tab().view == RepoView::Readme && !app.tab().is_all_view());
+    let narrow = main.width < 100;
+    let left_width = if narrow { 28 } else { 32 };
+    let readme_full = app.tab().view == RepoView::Readme && !app.tab().is_all_view();
+    let show_preview = !narrow && !readme_full;
     let columns = if show_preview {
         Layout::default()
             .direction(Direction::Horizontal)
@@ -66,7 +68,11 @@ pub fn render(f: &mut Frame, app: &App) {
     middle::render(f, app, middle);
 
     if app.tab().detail.is_some() {
-        let modal_area = centered(area, 80, 80);
+        let modal_area = if narrow {
+            centered(area, 96, 90)
+        } else {
+            centered(area, 80, 80)
+        };
         f.render_widget(Clear, modal_area);
         let inner = inner_block(f, modal_area, "");
         if let Some(d) = &app.tab().detail {
