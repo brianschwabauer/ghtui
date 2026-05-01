@@ -1,0 +1,3 @@
+- [ ] Add .git
+- [ ] Add ability to add "favorites" or "pinned" repos to the top of the list. If no repo is pinned, don't show the "Pinned" label section. I'd also like for this to be a shortcut - but I'm not sure what the character should be. These "pinned" repos will need to be saved locally - probably in the config file. I don't want it to change anything with my github account.
+- [ ] I'm not seeing repos for organizations I belong to. I belong to an organization "showandtour" (as an owner) that has several repos. Those repos don't show up in my ACTIVE section or ORGS section (no ORGS section shows up for me). I do want to make sure my repos show up in one or the other - but not both lists. I don't want any repos repeated.

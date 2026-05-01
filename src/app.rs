@@ -1,0 +1,1481 @@
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use fuzzy_matcher::skim::SkimMatcherV2;
+use fuzzy_matcher::FuzzyMatcher;
+use tokio::sync::mpsc;
+
+use crate::cache::Cache;
+use crate::config::Config;
+use crate::error::Result;
+use crate::github::{Github, MergeMethod, ReviewEvent};
+use crate::models::{Comment, Issue, PullRequest, Repo, SyncStatus};
+use crate::sync::{SyncEvent, SyncRequest};
+use crate::ui::new_pr::NewPrState;
+
+const PAGE_JUMP: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Repos,
+    Middle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoView {
+    Prs,
+    Issues,
+    Readme,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetailKind {
+    Pr,
+    Issue,
+}
+
+#[derive(Debug, Clone)]
+pub struct Detail {
+    pub kind: DetailKind,
+    pub pr: Option<PullRequest>,
+    pub issue: Option<Issue>,
+    pub comments: Vec<Comment>,
+    pub comments_loaded: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Overlay {
+    None,
+    Help,
+    NewPr,
+    Palette,
+    Search,
+    Confirm(ConfirmKind),
+    Input(InputKind),
+}
+
+#[derive(Debug, Clone)]
+pub enum Target {
+    Pr(PullRequest),
+    Issue(Issue),
+}
+
+impl Target {
+    pub fn full_name(&self) -> &str {
+        match self {
+            Target::Pr(p) => &p.repo_full_name,
+            Target::Issue(i) => &i.repo_full_name,
+        }
+    }
+    pub fn number(&self) -> i64 {
+        match self {
+            Target::Pr(p) => p.number,
+            Target::Issue(i) => i.number,
+        }
+    }
+    pub fn title(&self) -> &str {
+        match self {
+            Target::Pr(p) => &p.title,
+            Target::Issue(i) => &i.title,
+        }
+    }
+    pub fn kind_path(&self) -> &'static str {
+        match self {
+            Target::Pr(_) => "pulls",
+            Target::Issue(_) => "issues",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ConfirmKind {
+    Merge { pr: PullRequest, method: MergeMethodChoice },
+    Close(Target),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeMethodChoice {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl MergeMethodChoice {
+    pub fn to_method(self) -> MergeMethod {
+        match self {
+            MergeMethodChoice::Merge => MergeMethod::Merge,
+            MergeMethodChoice::Squash => MergeMethod::Squash,
+            MergeMethodChoice::Rebase => MergeMethod::Rebase,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            MergeMethodChoice::Merge => "merge",
+            MergeMethodChoice::Squash => "squash",
+            MergeMethodChoice::Rebase => "rebase",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum InputKind {
+    Comment(Target),
+    RequestChanges(PullRequest),
+    Rename(Target),
+}
+
+#[derive(Debug, Clone)]
+pub struct Tab {
+    pub repos: Vec<Repo>,
+    pub repo_idx: usize,
+    pub pane: Pane,
+    pub view: RepoView,
+    pub prs: Vec<PullRequest>,
+    pub pr_idx: usize,
+    pub issues: Vec<Issue>,
+    pub issue_idx: usize,
+    pub readme: String,
+    pub readme_scroll: u16,
+    pub detail: Option<Detail>,
+    pub detail_scroll: u16,
+    pub detail_max_scroll: std::cell::Cell<u16>,
+    pub readme_max_scroll: std::cell::Cell<u16>,
+    pub all_prs: Vec<PullRequest>,
+    pub repos_loaded: bool,
+    pub all_prs_loaded: bool,
+    pub prs_loaded: HashSet<i64>,
+    pub issues_loaded: HashSet<i64>,
+    pub readme_loaded: HashSet<i64>,
+}
+
+impl Tab {
+    pub fn new() -> Self {
+        Self {
+            repos: Vec::new(),
+            repo_idx: 0,
+            pane: Pane::Repos,
+            view: RepoView::Prs,
+            prs: Vec::new(),
+            pr_idx: 0,
+            issues: Vec::new(),
+            issue_idx: 0,
+            readme: String::new(),
+            readme_scroll: 0,
+            detail: None,
+            detail_scroll: 0,
+            detail_max_scroll: std::cell::Cell::new(0),
+            readme_max_scroll: std::cell::Cell::new(0),
+            all_prs: Vec::new(),
+            repos_loaded: false,
+            all_prs_loaded: false,
+            prs_loaded: HashSet::new(),
+            issues_loaded: HashSet::new(),
+            readme_loaded: HashSet::new(),
+        }
+    }
+
+    pub fn current_repo(&self) -> Option<&Repo> {
+        if self.repo_idx == 0 {
+            return None;
+        }
+        self.repos.get(self.repo_idx - 1)
+    }
+
+    pub fn is_all_view(&self) -> bool {
+        self.repo_idx == 0
+    }
+
+    pub fn current_pr(&self) -> Option<&PullRequest> {
+        let list = if self.is_all_view() { &self.all_prs } else { &self.prs };
+        list.get(self.pr_idx)
+    }
+
+    pub fn current_issue(&self) -> Option<&Issue> {
+        self.issues.get(self.issue_idx)
+    }
+}
+
+pub struct App {
+    pub cache: Cache,
+    pub gh: Github,
+    pub sync_tx: mpsc::Sender<SyncRequest>,
+    pub sync_rx: mpsc::Receiver<SyncEvent>,
+    pub config: Config,
+
+    pub tabs: Vec<Tab>,
+    pub active_tab: usize,
+
+    pub sync_status: SyncStatus,
+    pub last_synced: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub status_message: Option<(String, Instant)>,
+
+    pub overlay: Overlay,
+    pub help_filter: String,
+    pub palette_query: String,
+    pub palette_idx: usize,
+    pub search_query: String,
+    pub key_buffer: String,
+    pub key_buffer_at: Option<Instant>,
+
+    pub new_pr: Option<NewPrState>,
+    pub input_buffer: String,
+
+    pub should_quit: bool,
+    pub pending_suspend: Option<SuspendCommand>,
+    pub cd_file: Option<std::path::PathBuf>,
+}
+
+pub struct SuspendCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl App {
+    pub async fn new(
+        cache: Cache,
+        gh: Github,
+        sync_tx: mpsc::Sender<SyncRequest>,
+        sync_rx: mpsc::Receiver<SyncEvent>,
+        config: Config,
+        cd_file: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
+        let mut tab = Tab::new();
+        let repos = cache.list_repos().await?;
+        let all_prs = cache.list_all_open_prs().await?;
+        if !repos.is_empty() {
+            tab.repos_loaded = true;
+        }
+        if !all_prs.is_empty() {
+            tab.all_prs_loaded = true;
+        }
+        tab.repos = repos;
+        tab.all_prs = all_prs;
+        Ok(App {
+            cache,
+            gh,
+            sync_tx,
+            sync_rx,
+            config,
+            tabs: vec![tab],
+            active_tab: 0,
+            sync_status: SyncStatus::Idle,
+            last_synced: None,
+            last_error: None,
+            status_message: None,
+            overlay: Overlay::None,
+            help_filter: String::new(),
+            palette_query: String::new(),
+            palette_idx: 0,
+            search_query: String::new(),
+            key_buffer: String::new(),
+            key_buffer_at: None,
+            new_pr: None,
+            input_buffer: String::new(),
+            should_quit: false,
+            pending_suspend: None,
+            cd_file,
+        })
+    }
+
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active_tab]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active_tab]
+    }
+
+    pub async fn handle_sync_event(&mut self, evt: SyncEvent) -> Result<()> {
+        match evt {
+            SyncEvent::Status(s) => {
+                self.sync_status = s;
+                if matches!(s, SyncStatus::Idle) {
+                    self.last_synced = Some(Utc::now());
+                }
+            }
+            SyncEvent::ReposUpdated => {
+                let repos = self.cache.list_repos().await?;
+                for tab in self.tabs.iter_mut() {
+                    tab.repos = repos.clone();
+                    if tab.repo_idx > tab.repos.len() {
+                        tab.repo_idx = 0;
+                    }
+                    tab.repos_loaded = true;
+                }
+                self.refresh_current_view().await?;
+            }
+            SyncEvent::PrsUpdated(repo_id) => {
+                for tab in self.tabs.iter_mut() {
+                    tab.prs_loaded.insert(repo_id);
+                }
+                let matches = self.tab().current_repo().map(|r| r.id == repo_id).unwrap_or(false);
+                if matches {
+                    let prs = self.cache.list_prs(repo_id).await?;
+                    let tab = self.tab_mut();
+                    tab.prs = prs;
+                    if tab.pr_idx >= tab.prs.len() {
+                        tab.pr_idx = tab.prs.len().saturating_sub(1);
+                    }
+                }
+            }
+            SyncEvent::IssuesUpdated(repo_id) => {
+                for tab in self.tabs.iter_mut() {
+                    tab.issues_loaded.insert(repo_id);
+                }
+                let matches = self.tab().current_repo().map(|r| r.id == repo_id).unwrap_or(false);
+                if matches {
+                    let issues = self.cache.list_issues(repo_id).await?;
+                    let tab = self.tab_mut();
+                    tab.issues = issues;
+                    if tab.issue_idx >= tab.issues.len() {
+                        tab.issue_idx = tab.issues.len().saturating_sub(1);
+                    }
+                }
+            }
+            SyncEvent::ReadmeUpdated(repo_id) => {
+                for tab in self.tabs.iter_mut() {
+                    tab.readme_loaded.insert(repo_id);
+                }
+                let matches = self.tab().current_repo().map(|r| r.id == repo_id).unwrap_or(false);
+                if matches {
+                    if let Some(rd) = self.cache.get_readme(repo_id).await? {
+                        self.tab_mut().readme = rd.content;
+                    } else {
+                        self.tab_mut().readme.clear();
+                    }
+                }
+            }
+            SyncEvent::PrCommentsLoaded { number, comments } => {
+                if let Some(d) = self.tab_mut().detail.as_mut() {
+                    let matches_pr = d
+                        .pr
+                        .as_ref()
+                        .map(|p| p.number == number)
+                        .unwrap_or(false);
+                    let matches_issue = d
+                        .issue
+                        .as_ref()
+                        .map(|i| i.number == number)
+                        .unwrap_or(false);
+                    if matches_pr || matches_issue {
+                        d.comments = comments;
+                        d.comments_loaded = true;
+                    }
+                }
+            }
+            SyncEvent::AllPrsUpdated => {
+                let prs = self.cache.list_all_open_prs().await?;
+                let tab = self.tab_mut();
+                tab.all_prs = prs;
+                tab.all_prs_loaded = true;
+            }
+            SyncEvent::Error(msg) => {
+                self.last_error = Some(msg);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn refresh_current_view(&mut self) -> Result<()> {
+        if self.tab().is_all_view() {
+            let prs = self.cache.list_all_open_prs().await?;
+            let tab = self.tab_mut();
+            if !prs.is_empty() {
+                tab.all_prs_loaded = true;
+            }
+            tab.all_prs = prs;
+            return Ok(());
+        }
+        let Some(repo) = self.tab().current_repo().cloned() else { return Ok(()) };
+        let view = self.tab().view;
+        match view {
+            RepoView::Prs => {
+                let prs = self.cache.list_prs(repo.id).await?;
+                let tab = self.tab_mut();
+                if !prs.is_empty() {
+                    tab.prs_loaded.insert(repo.id);
+                }
+                tab.prs = prs;
+                if tab.pr_idx >= tab.prs.len() {
+                    tab.pr_idx = tab.prs.len().saturating_sub(1);
+                }
+            }
+            RepoView::Issues => {
+                let issues = self.cache.list_issues(repo.id).await?;
+                let tab = self.tab_mut();
+                if !issues.is_empty() {
+                    tab.issues_loaded.insert(repo.id);
+                }
+                tab.issues = issues;
+                if tab.issue_idx >= tab.issues.len() {
+                    tab.issue_idx = tab.issues.len().saturating_sub(1);
+                }
+            }
+            RepoView::Readme => {
+                let readme = self.cache.get_readme(repo.id).await?;
+                let tab = self.tab_mut();
+                if let Some(rd) = readme {
+                    if !rd.content.is_empty() {
+                        tab.readme_loaded.insert(repo.id);
+                    }
+                    tab.readme = rd.content;
+                } else {
+                    tab.readme.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn request_view_data(&mut self) -> Result<()> {
+        let tab = self.tab();
+        if tab.is_all_view() {
+            let _ = self.sync_tx.send(SyncRequest::RefreshAllPrs).await;
+            return Ok(());
+        }
+        if let Some(repo) = tab.current_repo() {
+            let r = repo.clone();
+            match tab.view {
+                RepoView::Prs => {
+                    let _ = self
+                        .sync_tx
+                        .send(SyncRequest::RefreshPrs {
+                            repo_id: r.id,
+                            owner: r.owner.clone(),
+                            name: r.name.clone(),
+                        })
+                        .await;
+                }
+                RepoView::Issues => {
+                    let _ = self
+                        .sync_tx
+                        .send(SyncRequest::RefreshIssues {
+                            repo_id: r.id,
+                            owner: r.owner.clone(),
+                            name: r.name.clone(),
+                        })
+                        .await;
+                }
+                RepoView::Readme => {
+                    let _ = self
+                        .sync_tx
+                        .send(SyncRequest::RefreshReadme {
+                            repo_id: r.id,
+                            owner: r.owner.clone(),
+                            name: r.name.clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn handle_key(&mut self, k: KeyEvent) -> Result<()> {
+        if k.kind != KeyEventKind::Press {
+            return Ok(());
+        }
+        if matches!(k.code, KeyCode::Char('c')) && k.modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return Ok(());
+        }
+        if !matches!(self.overlay, Overlay::None) {
+            self.handle_overlay_key(k).await?;
+            return Ok(());
+        }
+        if self.tab().detail.is_some() {
+            self.handle_detail_key(k).await?;
+            return Ok(());
+        }
+        self.handle_main_key(k).await
+    }
+
+    async fn handle_main_key(&mut self, k: KeyEvent) -> Result<()> {
+        let buf_active = self
+            .key_buffer_at
+            .map(|t| t.elapsed() < Duration::from_millis(700))
+            .unwrap_or(false);
+        if !buf_active {
+            self.key_buffer.clear();
+        }
+        match (k.code, k.modifiers) {
+            (KeyCode::Char('q'), _) => self.should_quit = true,
+            (KeyCode::Char('?'), _) | (KeyCode::Char('~'), _) => self.overlay = Overlay::Help,
+            (KeyCode::Char(':'), _) => {
+                self.overlay = Overlay::Palette;
+                self.palette_query.clear();
+                self.palette_idx = 0;
+            }
+            (KeyCode::Char('/'), _) | (KeyCode::Char('f'), _) => {
+                self.overlay = Overlay::Search;
+            }
+            (KeyCode::Esc, _) if !self.search_query.is_empty() => {
+                self.search_query.clear();
+            }
+            (KeyCode::Char('t'), _) => self.new_tab().await?,
+            (KeyCode::Char('x'), _) => self.close_tab(),
+            (KeyCode::Char(c), _) if c.is_ascii_digit() && c != '0' => {
+                let n = (c as u8 - b'0') as usize - 1;
+                if n < self.tabs.len() {
+                    self.active_tab = n;
+                }
+            }
+            (KeyCode::Char('R'), _) => {
+                let _ = self.sync_tx.send(SyncRequest::RefreshRepos).await;
+                self.request_view_data().await?;
+                self.flash("refreshing");
+            }
+            (KeyCode::Tab, _) => {
+                self.cycle_view();
+                self.refresh_current_view().await?;
+                self.request_view_data().await?;
+            }
+            (KeyCode::Char('p'), _) => {
+                self.tab_mut().view = RepoView::Prs;
+                self.refresh_current_view().await?;
+                self.request_view_data().await?;
+            }
+            (KeyCode::Char('i'), _) => {
+                self.tab_mut().view = RepoView::Issues;
+                self.refresh_current_view().await?;
+                self.request_view_data().await?;
+            }
+            (KeyCode::Char('j'), _) | (KeyCode::Down, _) => self.move_down().await?,
+            (KeyCode::Char('k'), _) | (KeyCode::Up, _) => self.move_up().await?,
+            (KeyCode::PageDown, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+                self.move_page_down().await?
+            }
+            (KeyCode::PageUp, _) | (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                self.move_page_up().await?
+            }
+            (KeyCode::Char('h'), _) | (KeyCode::Left, _) => self.move_left(),
+            (KeyCode::Char('l'), _) | (KeyCode::Right, _) | (KeyCode::Enter, _) => {
+                self.move_right_or_open().await?
+            }
+            (KeyCode::Char('G'), _) => self.move_bottom().await?,
+            (KeyCode::Char('g'), _) => {
+                if self.key_buffer == "g" {
+                    self.move_top().await?;
+                    self.key_buffer.clear();
+                } else {
+                    self.key_buffer = "g".into();
+                    self.key_buffer_at = Some(Instant::now());
+                }
+            }
+            (KeyCode::Char('o'), _) => self.open_in_browser(),
+            (KeyCode::Char('y'), _) => self.yank_url(),
+            (KeyCode::Char('s'), _) if self.tab().pane == Pane::Repos => self.toggle_star().await?,
+            (KeyCode::Char('c'), _) if self.tab().pane == Pane::Repos => {
+                if self.key_buffer == "c" {
+                    self.print_cd_path();
+                    self.key_buffer.clear();
+                } else {
+                    self.key_buffer = "c".into();
+                    self.key_buffer_at = Some(Instant::now());
+                }
+            }
+            (KeyCode::Char('d'), _) if self.tab().pane == Pane::Repos => {
+                if self.key_buffer == "c" {
+                    self.print_cd_path();
+                    self.key_buffer.clear();
+                }
+            }
+            (KeyCode::Char('c'), _) if self.tab().pane == Pane::Middle => {
+                if let Some(t) = self.target_any() {
+                    self.start_comment(t);
+                }
+            }
+            (KeyCode::Char('a'), _) if self.tab().pane == Pane::Middle => {
+                if let Some(pr) = self.target_pr() {
+                    self.do_approve(&pr).await?;
+                }
+            }
+            (KeyCode::Char('A'), _) if self.tab().pane == Pane::Middle => {
+                if let Some(pr) = self.target_pr() {
+                    self.start_request_changes(pr);
+                }
+            }
+            (KeyCode::Char('m'), _) if self.tab().pane == Pane::Middle => {
+                if let Some(pr) = self.target_pr() {
+                    self.overlay = Overlay::Confirm(ConfirmKind::Merge {
+                        pr,
+                        method: MergeMethodChoice::Squash,
+                    });
+                }
+            }
+            (KeyCode::Char('d'), _) if self.tab().pane == Pane::Middle => {
+                if let Some(pr) = self.target_pr() {
+                    self.show_diff_for(&pr).await;
+                }
+            }
+            (KeyCode::Char('D'), _) if self.tab().pane == Pane::Middle => {
+                if let Some(t) = self.target_any() {
+                    self.overlay = Overlay::Confirm(ConfirmKind::Close(t));
+                }
+            }
+            (KeyCode::Char('r'), _) if self.tab().pane == Pane::Middle => {
+                if let Some(t) = self.target_any() {
+                    self.start_rename(t);
+                }
+            }
+            (KeyCode::Char('n'), _) if matches!(self.tab().view, RepoView::Prs) => {
+                self.start_new_pr().await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_detail_key(&mut self, k: KeyEvent) -> Result<()> {
+        match (k.code, k.modifiers) {
+            (KeyCode::Char('q'), _) | (KeyCode::Esc, _) | (KeyCode::Char('h'), _) | (KeyCode::Left, _) => {
+                self.tab_mut().detail = None;
+                self.tab_mut().detail_scroll = 0;
+            }
+            (KeyCode::Char('j'), _) | (KeyCode::Down, _) => {
+                let max = self.tab().detail_max_scroll.get();
+                self.tab_mut().detail_scroll = self.tab().detail_scroll.saturating_add(1).min(max);
+            }
+            (KeyCode::Char('k'), _) | (KeyCode::Up, _) => {
+                self.tab_mut().detail_scroll = self.tab().detail_scroll.saturating_sub(1);
+            }
+            (KeyCode::PageDown, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+                let max = self.tab().detail_max_scroll.get();
+                self.tab_mut().detail_scroll = self.tab().detail_scroll.saturating_add(10).min(max);
+            }
+            (KeyCode::PageUp, _) | (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                self.tab_mut().detail_scroll = self.tab().detail_scroll.saturating_sub(10);
+            }
+            (KeyCode::Char('o'), _) => self.open_in_browser(),
+            (KeyCode::Char('y'), _) => self.yank_url(),
+            (KeyCode::Char('m'), _) => {
+                if let Some(pr) = self.target_pr() {
+                    self.overlay = Overlay::Confirm(ConfirmKind::Merge {
+                        pr,
+                        method: MergeMethodChoice::Squash,
+                    });
+                }
+            }
+            (KeyCode::Char('a'), _) => {
+                if let Some(pr) = self.target_pr() {
+                    self.do_approve(&pr).await?;
+                }
+            }
+            (KeyCode::Char('A'), _) => {
+                if let Some(pr) = self.target_pr() {
+                    self.start_request_changes(pr);
+                }
+            }
+            (KeyCode::Char('c'), _) => {
+                if let Some(t) = self.target_any() {
+                    self.start_comment(t);
+                }
+            }
+            (KeyCode::Char('d'), _) => {
+                if let Some(pr) = self.target_pr() {
+                    self.show_diff_for(&pr).await;
+                }
+            }
+            (KeyCode::Char('r'), _) => {
+                if let Some(t) = self.target_any() {
+                    self.start_rename(t);
+                }
+            }
+            (KeyCode::Char('D'), _) | (KeyCode::Char('C'), _) => {
+                if let Some(t) = self.target_any() {
+                    self.overlay = Overlay::Confirm(ConfirmKind::Close(t));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_overlay_key(&mut self, k: KeyEvent) -> Result<()> {
+        match self.overlay.clone() {
+            Overlay::Help => match (k.code, k.modifiers) {
+                (KeyCode::Esc, _) | (KeyCode::Char('q'), _) | (KeyCode::Char('?'), _) | (KeyCode::Char('~'), _) => {
+                    self.overlay = Overlay::None;
+                    self.help_filter.clear();
+                }
+                (KeyCode::Backspace, _) => {
+                    self.help_filter.pop();
+                }
+                (KeyCode::Char(c), _) => {
+                    self.help_filter.push(c);
+                }
+                _ => {}
+            },
+            Overlay::Search => match (k.code, k.modifiers) {
+                (KeyCode::Esc, _) => {
+                    self.overlay = Overlay::None;
+                    self.search_query.clear();
+                }
+                (KeyCode::Enter, _) => self.overlay = Overlay::None,
+                (KeyCode::Down, _) => self.move_down().await?,
+                (KeyCode::Up, _) => self.move_up().await?,
+                (KeyCode::PageDown, _) => self.move_page_down().await?,
+                (KeyCode::PageUp, _) => self.move_page_up().await?,
+                (KeyCode::Right, _) => {
+                    self.overlay = Overlay::None;
+                    self.move_right_or_open().await?;
+                }
+                (KeyCode::Backspace, _) => {
+                    self.search_query.pop();
+                    self.snap_to_first_match().await?;
+                }
+                (KeyCode::Char(c), _) => {
+                    self.search_query.push(c);
+                    self.snap_to_first_match().await?;
+                }
+                _ => {}
+            },
+            Overlay::Palette => match (k.code, k.modifiers) {
+                (KeyCode::Esc, _) => {
+                    self.overlay = Overlay::None;
+                    self.palette_query.clear();
+                }
+                (KeyCode::Backspace, _) => {
+                    self.palette_query.pop();
+                }
+                (KeyCode::Down, _) => self.palette_idx += 1,
+                (KeyCode::Up, _) => self.palette_idx = self.palette_idx.saturating_sub(1),
+                (KeyCode::Enter, _) => {
+                    let cmd = crate::ui::palette::execute(self).await;
+                    self.overlay = Overlay::None;
+                    self.palette_query.clear();
+                    if let Err(e) = cmd {
+                        self.last_error = Some(e.to_string());
+                    }
+                }
+                (KeyCode::Char(c), _) => {
+                    self.palette_query.push(c);
+                    self.palette_idx = 0;
+                }
+                _ => {}
+            },
+            Overlay::NewPr => crate::ui::new_pr::handle_key(self, k).await?,
+            Overlay::Confirm(kind) => self.handle_confirm_key(k, kind).await?,
+            Overlay::Input(kind) => self.handle_input_key(k, kind).await?,
+            Overlay::None => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_confirm_key(&mut self, k: KeyEvent, kind: ConfirmKind) -> Result<()> {
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.overlay = Overlay::None;
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                self.overlay = Overlay::None;
+                match kind {
+                    ConfirmKind::Merge { pr, method } => self.do_merge(&pr, method).await?,
+                    ConfirmKind::Close(t) => self.do_close(&t).await?,
+                }
+            }
+            KeyCode::Char('s') => {
+                if let ConfirmKind::Merge { pr, .. } = kind {
+                    self.overlay = Overlay::Confirm(ConfirmKind::Merge { pr, method: MergeMethodChoice::Squash });
+                }
+            }
+            KeyCode::Char('m') => {
+                if let ConfirmKind::Merge { pr, .. } = kind {
+                    self.overlay = Overlay::Confirm(ConfirmKind::Merge { pr, method: MergeMethodChoice::Merge });
+                }
+            }
+            KeyCode::Char('r') => {
+                if let ConfirmKind::Merge { pr, .. } = kind {
+                    self.overlay = Overlay::Confirm(ConfirmKind::Merge { pr, method: MergeMethodChoice::Rebase });
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_input_key(&mut self, k: KeyEvent, kind: InputKind) -> Result<()> {
+        match k.code {
+            KeyCode::Esc => {
+                self.overlay = Overlay::None;
+                self.input_buffer.clear();
+            }
+            KeyCode::Enter => {
+                let body = std::mem::take(&mut self.input_buffer);
+                self.overlay = Overlay::None;
+                match kind {
+                    InputKind::Comment(t) => self.do_comment(&t, &body).await?,
+                    InputKind::RequestChanges(pr) => self.do_request_changes(&pr, &body).await?,
+                    InputKind::Rename(t) => self.do_rename(&t, &body).await?,
+                }
+            }
+            KeyCode::Backspace => {
+                self.input_buffer.pop();
+            }
+            KeyCode::Char(c) => self.input_buffer.push(c),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn cycle_view(&mut self) {
+        let v = match self.tab().view {
+            RepoView::Prs => RepoView::Issues,
+            RepoView::Issues => RepoView::Readme,
+            RepoView::Readme => RepoView::Prs,
+        };
+        self.tab_mut().view = v;
+    }
+
+    pub fn filtered_repo_indices(&self) -> Vec<usize> {
+        let all: Vec<usize> = (0..self.tab().repos.len()).collect();
+        if self.search_query.is_empty() || self.tab().pane != Pane::Repos {
+            return all;
+        }
+        fuzzy_filter(self.tab().repos.iter().enumerate(), &self.search_query, |(_, r)| {
+            format!("{}/{}", r.owner, r.name)
+        })
+        .into_iter()
+        .map(|(i, _)| i)
+        .collect()
+    }
+
+    pub fn filtered_pr_indices(&self) -> Vec<usize> {
+        let list = if self.tab().is_all_view() { &self.tab().all_prs } else { &self.tab().prs };
+        let all: Vec<usize> = (0..list.len()).collect();
+        if self.search_query.is_empty() || self.tab().pane != Pane::Middle {
+            return all;
+        }
+        fuzzy_filter(list.iter().enumerate(), &self.search_query, |(_, p)| {
+            format!("{} {} {} #{}", p.repo_full_name, p.title, p.author, p.number)
+        })
+        .into_iter()
+        .map(|(i, _)| i)
+        .collect()
+    }
+
+    pub fn filtered_issue_indices(&self) -> Vec<usize> {
+        let list = &self.tab().issues;
+        let all: Vec<usize> = (0..list.len()).collect();
+        if self.search_query.is_empty() || self.tab().pane != Pane::Middle {
+            return all;
+        }
+        fuzzy_filter(list.iter().enumerate(), &self.search_query, |(_, i)| {
+            format!("{} {} #{}", i.title, i.author, i.number)
+        })
+        .into_iter()
+        .map(|(i, _)| i)
+        .collect()
+    }
+
+    fn nav_repo(&mut self, delta: isize, page: bool) {
+        let filtered = self.filtered_repo_indices();
+        let display_len = filtered.len() + 1;
+        if display_len == 0 {
+            return;
+        }
+        let cur_pos = self.repo_display_position(&filtered);
+        let new_pos = step_pos(cur_pos, display_len, delta, page);
+        self.tab_mut().repo_idx = if new_pos == 0 { 0 } else { filtered[new_pos - 1] + 1 };
+    }
+
+    fn repo_display_position(&self, filtered: &[usize]) -> usize {
+        if self.tab().repo_idx == 0 {
+            return 0;
+        }
+        let target = self.tab().repo_idx - 1;
+        filtered.iter().position(|&i| i == target).map(|p| p + 1).unwrap_or(0)
+    }
+
+    fn nav_pr(&mut self, delta: isize, page: bool) {
+        let filtered = self.filtered_pr_indices();
+        if filtered.is_empty() {
+            return;
+        }
+        let cur = filtered.iter().position(|&i| i == self.tab().pr_idx).unwrap_or(0);
+        let new = step_pos(cur, filtered.len(), delta, page);
+        self.tab_mut().pr_idx = filtered[new];
+    }
+
+    fn nav_issue(&mut self, delta: isize, page: bool) {
+        let filtered = self.filtered_issue_indices();
+        if filtered.is_empty() {
+            return;
+        }
+        let cur = filtered.iter().position(|&i| i == self.tab().issue_idx).unwrap_or(0);
+        let new = step_pos(cur, filtered.len(), delta, page);
+        self.tab_mut().issue_idx = filtered[new];
+    }
+
+    async fn move_down(&mut self) -> Result<()> {
+        self.move_by(1, false).await
+    }
+
+    async fn move_up(&mut self) -> Result<()> {
+        self.move_by(-1, false).await
+    }
+
+    async fn move_page_down(&mut self) -> Result<()> {
+        self.move_by(1, true).await
+    }
+
+    async fn move_page_up(&mut self) -> Result<()> {
+        self.move_by(-1, true).await
+    }
+
+    async fn move_by(&mut self, delta: isize, page: bool) -> Result<()> {
+        match self.tab().pane {
+            Pane::Repos => {
+                self.nav_repo(delta, page);
+                self.refresh_current_view().await?;
+                self.schedule_prefetch().await;
+            }
+            Pane::Middle => match self.tab().view {
+                RepoView::Prs => self.nav_pr(delta, page),
+                RepoView::Issues => self.nav_issue(delta, page),
+                RepoView::Readme => {
+                    let step = if page { (PAGE_JUMP as i32) * delta as i32 } else { delta as i32 };
+                    let max = self.tab().readme_max_scroll.get() as i32;
+                    let s = (self.tab().readme_scroll as i32 + step).clamp(0, max);
+                    self.tab_mut().readme_scroll = s as u16;
+                }
+            },
+        }
+        Ok(())
+    }
+
+    async fn move_top(&mut self) -> Result<()> {
+        match self.tab().pane {
+            Pane::Repos => {
+                self.tab_mut().repo_idx = 0;
+                self.refresh_current_view().await?;
+            }
+            Pane::Middle => match self.tab().view {
+                RepoView::Prs => {
+                    let f = self.filtered_pr_indices();
+                    if let Some(&i) = f.first() {
+                        self.tab_mut().pr_idx = i;
+                    }
+                }
+                RepoView::Issues => {
+                    let f = self.filtered_issue_indices();
+                    if let Some(&i) = f.first() {
+                        self.tab_mut().issue_idx = i;
+                    }
+                }
+                RepoView::Readme => self.tab_mut().readme_scroll = 0,
+            },
+        }
+        Ok(())
+    }
+
+    async fn move_bottom(&mut self) -> Result<()> {
+        match self.tab().pane {
+            Pane::Repos => {
+                let f = self.filtered_repo_indices();
+                self.tab_mut().repo_idx = f.last().map(|&i| i + 1).unwrap_or(0);
+                self.refresh_current_view().await?;
+            }
+            Pane::Middle => match self.tab().view {
+                RepoView::Prs => {
+                    let f = self.filtered_pr_indices();
+                    if let Some(&i) = f.last() {
+                        self.tab_mut().pr_idx = i;
+                    }
+                }
+                RepoView::Issues => {
+                    let f = self.filtered_issue_indices();
+                    if let Some(&i) = f.last() {
+                        self.tab_mut().issue_idx = i;
+                    }
+                }
+                RepoView::Readme => {
+                    self.tab_mut().readme_scroll = self.tab().readme_max_scroll.get();
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn move_left(&mut self) {
+        if self.tab().pane == Pane::Middle {
+            self.tab_mut().pane = Pane::Repos;
+        }
+    }
+
+    async fn move_right_or_open(&mut self) -> Result<()> {
+        match self.tab().pane {
+            Pane::Repos => {
+                self.tab_mut().pane = Pane::Middle;
+                self.refresh_current_view().await?;
+                self.request_view_data().await?;
+            }
+            Pane::Middle => match self.tab().view {
+                RepoView::Prs => {
+                    if let Some(pr) = self.tab().current_pr().cloned() {
+                        self.open_pr_detail(pr).await;
+                    }
+                }
+                RepoView::Issues => {
+                    if let Some(issue) = self.tab().current_issue().cloned() {
+                        self.tab_mut().detail = Some(Detail {
+                            kind: DetailKind::Issue,
+                            pr: None,
+                            issue: Some(issue),
+                            comments: Vec::new(),
+                            comments_loaded: false,
+                        });
+                        self.tab_mut().detail_scroll = 0;
+                        self.tab().detail_max_scroll.set(0);
+                        self.fetch_detail_comments().await;
+                    }
+                }
+                RepoView::Readme => {}
+            },
+        }
+        Ok(())
+    }
+
+    async fn open_pr_detail(&mut self, pr: PullRequest) {
+        self.tab_mut().detail = Some(Detail {
+            kind: DetailKind::Pr,
+            pr: Some(pr),
+            issue: None,
+            comments: Vec::new(),
+            comments_loaded: false,
+        });
+        self.tab_mut().detail_scroll = 0;
+        self.tab().detail_max_scroll.set(0);
+        self.fetch_detail_comments().await;
+    }
+
+    async fn fetch_detail_comments(&mut self) {
+        let Some(d) = self.tab().detail.as_ref() else { return };
+        let (full, number) = if let Some(pr) = &d.pr {
+            (pr.repo_full_name.clone(), pr.number)
+        } else if let Some(is) = &d.issue {
+            (is.repo_full_name.clone(), is.number)
+        } else {
+            return;
+        };
+        let (owner, name, _) = parse_repo(&full, number as u64);
+        let _ = self
+            .sync_tx
+            .send(SyncRequest::FetchPrComments { owner, name, number })
+            .await;
+    }
+
+    async fn schedule_prefetch(&mut self) {
+        if self.tab().is_all_view() {
+            let _ = self.sync_tx.send(SyncRequest::RefreshAllPrs).await;
+            return;
+        }
+        let view = self.tab().view;
+        let Some(repo) = self.tab().current_repo().cloned() else {
+            return;
+        };
+        let req = match view {
+            RepoView::Prs => SyncRequest::RefreshPrs {
+                repo_id: repo.id,
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+            },
+            RepoView::Issues => SyncRequest::RefreshIssues {
+                repo_id: repo.id,
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+            },
+            RepoView::Readme => SyncRequest::RefreshReadme {
+                repo_id: repo.id,
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+            },
+        };
+        let _ = self.sync_tx.send(req).await;
+    }
+
+    async fn new_tab(&mut self) -> Result<()> {
+        let mut tab = Tab::new();
+        let repos = self.cache.list_repos().await?;
+        let all_prs = self.cache.list_all_open_prs().await?;
+        if !repos.is_empty() {
+            tab.repos_loaded = true;
+        }
+        if !all_prs.is_empty() {
+            tab.all_prs_loaded = true;
+        }
+        tab.repos = repos;
+        tab.all_prs = all_prs;
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        Ok(())
+    }
+
+    fn close_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            self.should_quit = true;
+            return;
+        }
+        self.tabs.remove(self.active_tab);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+    }
+
+    fn open_in_browser(&mut self) {
+        let url = self.url_for_focus();
+        if let Some(u) = url {
+            let _ = open::that(&u);
+            self.flash(&format!("opened {}", u));
+        }
+    }
+
+    fn yank_url(&mut self) {
+        if let Some(u) = self.url_for_focus() {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(u.clone());
+                self.flash(&format!("yanked {}", u));
+            }
+        }
+    }
+
+    fn url_for_focus(&self) -> Option<String> {
+        if let Some(d) = &self.tab().detail {
+            if let Some(pr) = &d.pr {
+                return Some(pr.html_url());
+            }
+            if let Some(is) = &d.issue {
+                return Some(is.html_url());
+            }
+        }
+        match self.tab().pane {
+            Pane::Repos => self.tab().current_repo().map(|r| r.html_url()),
+            Pane::Middle => match self.tab().view {
+                RepoView::Prs => self.tab().current_pr().map(|p| p.html_url()),
+                RepoView::Issues => self.tab().current_issue().map(|i| i.html_url()),
+                RepoView::Readme => self.tab().current_repo().map(|r| r.html_url()),
+            },
+        }
+    }
+
+    async fn toggle_star(&mut self) -> Result<()> {
+        if let Some(repo) = self.tab().current_repo().cloned() {
+            if repo.starred {
+                self.gh.unstar(&repo.owner, &repo.name).await?;
+                self.flash(&format!("unstarred {}", repo.full_name()));
+            } else {
+                self.gh.star(&repo.owner, &repo.name).await?;
+                self.flash(&format!("starred {}", repo.full_name()));
+            }
+            let _ = self.sync_tx.send(SyncRequest::RefreshRepos).await;
+        }
+        Ok(())
+    }
+
+    fn print_cd_path(&mut self) {
+        let Some(repo) = self.tab().current_repo() else { return };
+        let root = self.config.local_repos_root_expanded();
+        let candidates = [
+            root.join(&repo.name),
+            root.join(format!("{}-{}", repo.owner, repo.name)),
+            root.join(&repo.owner).join(&repo.name),
+        ];
+        let path = candidates.iter().find(|p| p.exists()).cloned();
+        if let Some(path) = path {
+            if let Some(file) = &self.cd_file {
+                let _ = std::fs::write(file, path.to_string_lossy().as_bytes());
+                self.should_quit = true;
+            } else {
+                self.flash(&format!("path: {}", path.display()));
+            }
+        } else {
+            self.flash(&format!("local repo not found under {}", root.display()));
+        }
+    }
+
+    pub fn target_pr(&self) -> Option<PullRequest> {
+        if let Some(d) = &self.tab().detail {
+            if let Some(pr) = &d.pr {
+                return Some(pr.clone());
+            }
+        }
+        if self.tab().pane == Pane::Middle && self.tab().view == RepoView::Prs {
+            return self.tab().current_pr().cloned();
+        }
+        None
+    }
+
+    pub fn target_issue(&self) -> Option<Issue> {
+        if let Some(d) = &self.tab().detail {
+            if let Some(is) = &d.issue {
+                return Some(is.clone());
+            }
+        }
+        if self.tab().pane == Pane::Middle && self.tab().view == RepoView::Issues {
+            return self.tab().current_issue().cloned();
+        }
+        None
+    }
+
+    pub fn target_any(&self) -> Option<Target> {
+        if let Some(pr) = self.target_pr() {
+            return Some(Target::Pr(pr));
+        }
+        if let Some(is) = self.target_issue() {
+            return Some(Target::Issue(is));
+        }
+        None
+    }
+
+    async fn do_merge(&mut self, pr: &PullRequest, method: MergeMethodChoice) -> Result<()> {
+        let (owner, name, number) = parse_repo(&pr.repo_full_name, pr.number as u64);
+        self.gh.merge_pr(&owner, &name, number, method.to_method()).await?;
+        self.flash(&format!("merged #{} ({})", pr.number, method.label()));
+        self.tab_mut().detail = None;
+        let _ = self
+            .sync_tx
+            .send(SyncRequest::RefreshPrs { repo_id: pr.repo_id, owner, name })
+            .await;
+        Ok(())
+    }
+
+    async fn do_approve(&mut self, pr: &PullRequest) -> Result<()> {
+        let (owner, name, number) = parse_repo(&pr.repo_full_name, pr.number as u64);
+        self.gh
+            .submit_review(&owner, &name, number, ReviewEvent::Approve, "")
+            .await?;
+        self.flash(&format!("approved #{}", pr.number));
+        Ok(())
+    }
+
+    async fn do_comment(&mut self, t: &Target, body: &str) -> Result<()> {
+        if body.trim().is_empty() {
+            return Ok(());
+        }
+        let (owner, name, number) = parse_repo(t.full_name(), t.number() as u64);
+        self.gh.comment_issue(&owner, &name, number, body).await?;
+        self.flash(&format!("commented on #{}", t.number()));
+        if let Some(d) = self.tab().detail.as_ref() {
+            let n = d
+                .pr
+                .as_ref()
+                .map(|p| p.number)
+                .or_else(|| d.issue.as_ref().map(|i| i.number));
+            if n == Some(t.number()) {
+                let _ = self
+                    .sync_tx
+                    .send(SyncRequest::FetchPrComments {
+                        owner,
+                        name,
+                        number: t.number(),
+                    })
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn do_request_changes(&mut self, pr: &PullRequest, body: &str) -> Result<()> {
+        let (owner, name, number) = parse_repo(&pr.repo_full_name, pr.number as u64);
+        self.gh
+            .submit_review(&owner, &name, number, ReviewEvent::RequestChanges, body)
+            .await?;
+        self.flash(&format!("changes requested on #{}", pr.number));
+        Ok(())
+    }
+
+    async fn do_rename(&mut self, t: &Target, title: &str) -> Result<()> {
+        if title.trim().is_empty() {
+            return Ok(());
+        }
+        let (owner, name, number) = parse_repo(t.full_name(), t.number() as u64);
+        self.gh
+            .update_title(t.kind_path(), &owner, &name, number, title)
+            .await?;
+        self.flash(&format!("renamed #{}", t.number()));
+        match t {
+            Target::Pr(pr) => {
+                let _ = self
+                    .sync_tx
+                    .send(SyncRequest::RefreshPrs { repo_id: pr.repo_id, owner, name })
+                    .await;
+            }
+            Target::Issue(_) => {
+                if let Some(repo) = self.tab().current_repo() {
+                    let _ = self
+                        .sync_tx
+                        .send(SyncRequest::RefreshIssues {
+                            repo_id: repo.id,
+                            owner,
+                            name,
+                        })
+                        .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn do_close(&mut self, t: &Target) -> Result<()> {
+        let (owner, name, number) = parse_repo(t.full_name(), t.number() as u64);
+        match t {
+            Target::Pr(pr) => {
+                self.gh.close_pr(&owner, &name, number).await?;
+                self.flash(&format!("closed PR #{}", pr.number));
+                let _ = self
+                    .sync_tx
+                    .send(SyncRequest::RefreshPrs { repo_id: pr.repo_id, owner, name })
+                    .await;
+            }
+            Target::Issue(is) => {
+                self.gh.close_issue(&owner, &name, number).await?;
+                self.flash(&format!("closed issue #{}", is.number));
+                if let Some(repo) = self.tab().current_repo() {
+                    let _ = self
+                        .sync_tx
+                        .send(SyncRequest::RefreshIssues {
+                            repo_id: repo.id,
+                            owner,
+                            name,
+                        })
+                        .await;
+                }
+            }
+        }
+        self.tab_mut().detail = None;
+        Ok(())
+    }
+
+    fn start_comment(&mut self, t: Target) {
+        self.input_buffer.clear();
+        self.overlay = Overlay::Input(InputKind::Comment(t));
+    }
+
+    fn start_request_changes(&mut self, pr: PullRequest) {
+        self.input_buffer.clear();
+        self.overlay = Overlay::Input(InputKind::RequestChanges(pr));
+    }
+
+    fn start_rename(&mut self, t: Target) {
+        self.input_buffer = t.title().to_string();
+        self.overlay = Overlay::Input(InputKind::Rename(t));
+    }
+
+    async fn show_diff_for(&mut self, pr: &PullRequest) {
+        let (owner, name, number) = parse_repo(&pr.repo_full_name, pr.number as u64);
+        self.pending_suspend = Some(SuspendCommand {
+            program: "sh".into(),
+            args: vec!["-c".into(), diff_command(&owner, &name, number)],
+        });
+    }
+
+    async fn start_new_pr(&mut self) -> Result<()> {
+        let Some(repo) = self.tab().current_repo().cloned() else { return Ok(()) };
+        self.new_pr = Some(NewPrState::new(repo));
+        self.overlay = Overlay::NewPr;
+        Ok(())
+    }
+
+    pub fn flash(&mut self, msg: &str) {
+        self.status_message = Some((msg.to_string(), Instant::now()));
+    }
+
+    async fn snap_to_first_match(&mut self) -> Result<()> {
+        match self.tab().pane {
+            Pane::Repos => {
+                let f = self.filtered_repo_indices();
+                if let Some(&i) = f.first() {
+                    self.tab_mut().repo_idx = i + 1;
+                    self.refresh_current_view().await?;
+                    self.schedule_prefetch().await;
+                }
+            }
+            Pane::Middle => match self.tab().view {
+                RepoView::Prs => {
+                    let f = self.filtered_pr_indices();
+                    if let Some(&i) = f.first() {
+                        self.tab_mut().pr_idx = i;
+                    }
+                }
+                RepoView::Issues => {
+                    let f = self.filtered_issue_indices();
+                    if let Some(&i) = f.first() {
+                        self.tab_mut().issue_idx = i;
+                    }
+                }
+                RepoView::Readme => {}
+            },
+        }
+        Ok(())
+    }
+}
+
+fn parse_repo(full: &str, number: u64) -> (String, String, u64) {
+    let mut it = full.splitn(2, '/');
+    let owner = it.next().unwrap_or("").to_string();
+    let name = it.next().unwrap_or("").to_string();
+    (owner, name, number)
+}
+
+pub fn diff_command(owner: &str, name: &str, number: u64) -> String {
+    let base = format!("gh pr diff {} -R {}/{}", number, owner, name);
+    if which::which("delta").is_ok() {
+        format!("{} | delta --paging=always", base)
+    } else if which::which("bat").is_ok() {
+        format!("{} | bat --paging=always --language=diff --style=plain --color=always", base)
+    } else {
+        format!("{} | less -R", base)
+    }
+}
+
+fn fuzzy_filter<I, T, F>(iter: I, query: &str, key: F) -> Vec<(usize, i64)>
+where
+    I: Iterator<Item = (usize, T)>,
+    F: Fn(&(usize, T)) -> String,
+{
+    let m = SkimMatcherV2::default().smart_case();
+    let mut scored: Vec<(usize, i64)> = iter
+        .filter_map(|item| {
+            let s = key(&item);
+            m.fuzzy_match(&s, query).map(|score| (item.0, score))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    scored
+}
+
+pub fn wrap_idx(value: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let m = len as isize;
+    let r = ((value % m) + m) % m;
+    r as usize
+}
+
+pub fn step_pos(cur: usize, len: usize, delta: isize, page: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let last = len - 1;
+    if !page {
+        let new = cur as isize + delta;
+        return wrap_idx(new, len);
+    }
+    if delta > 0 {
+        if cur == last {
+            0
+        } else {
+            (cur + PAGE_JUMP).min(last)
+        }
+    } else {
+        if cur == 0 {
+            last
+        } else {
+            cur.saturating_sub(PAGE_JUMP)
+        }
+    }
+}

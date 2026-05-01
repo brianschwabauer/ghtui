@@ -1,0 +1,273 @@
+use chrono::{DateTime, Utc};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::Frame;
+
+use crate::app::{App, Pane, RepoView};
+use crate::models::{CiState, Issue, PullRequest, ReviewState};
+use crate::theme::MOCHA;
+use crate::ui::markdown;
+
+pub fn render(f: &mut Frame, app: &App, area: Rect) {
+    let focused = app.tab().pane == Pane::Middle;
+    let title = title_for(app);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(MOCHA.block_border(focused))
+        .title(title)
+        .title_style(if focused { MOCHA.focus() } else { MOCHA.title() });
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if app.tab().is_all_view() {
+        let loaded = app.tab().all_prs_loaded;
+        render_pr_list(f, app, inner, &app.tab().all_prs, app.tab().pr_idx, true, loaded);
+        return;
+    }
+    let Some(repo) = app.tab().current_repo() else {
+        let p = Paragraph::new(Text::from("no repo selected").style(MOCHA.dim()));
+        f.render_widget(p, inner);
+        return;
+    };
+    let repo_id = repo.id;
+
+    match app.tab().view {
+        RepoView::Prs => {
+            let loaded = app.tab().prs_loaded.contains(&repo_id);
+            render_pr_list(f, app, inner, &app.tab().prs, app.tab().pr_idx, false, loaded);
+        }
+        RepoView::Issues => {
+            let loaded = app.tab().issues_loaded.contains(&repo_id);
+            render_issue_list(f, app, inner, loaded);
+        }
+        RepoView::Readme => {
+            let loaded = app.tab().readme_loaded.contains(&repo_id);
+            render_readme(f, app, inner, loaded);
+        }
+    }
+}
+
+fn title_for(app: &App) -> String {
+    if app.tab().is_all_view() {
+        return " ✦ All Pull Requests ".into();
+    }
+    let view = match app.tab().view {
+        RepoView::Prs => "Pull Requests",
+        RepoView::Issues => "Issues",
+        RepoView::Readme => "README",
+    };
+    if let Some(r) = app.tab().current_repo() {
+        format!(" {} — {} ", r.full_name(), view)
+    } else {
+        format!(" {} ", view)
+    }
+}
+
+fn render_pr_list(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    prs: &[PullRequest],
+    idx: usize,
+    show_repo: bool,
+    loaded: bool,
+) {
+    let filtered = app.filtered_pr_indices();
+    if prs.is_empty() {
+        let msg = if loaded {
+            "no open pull requests"
+        } else {
+            "Loading pull requests…"
+        };
+        f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), area);
+        return;
+    }
+    if filtered.is_empty() {
+        f.render_widget(
+            Paragraph::new(Text::from("no matches").style(MOCHA.dim())),
+            area,
+        );
+        return;
+    }
+    let items: Vec<ListItem> = filtered
+        .iter()
+        .filter_map(|&i| prs.get(i))
+        .map(|p| pr_item(p, show_repo))
+        .collect();
+    let mut state = ListState::default();
+    let pos = filtered.iter().position(|&i| i == idx).unwrap_or(0);
+    state.select(Some(pos.min(filtered.len().saturating_sub(1))));
+    let list = List::new(items)
+        .highlight_style(MOCHA.selected())
+        .highlight_symbol(if app.tab().pane == Pane::Middle { "▎ " } else { "  " });
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn pr_item(p: &PullRequest, show_repo: bool) -> ListItem<'static> {
+    let mut top: Vec<Span> = Vec::new();
+    top.push(Span::styled(format!("#{:<5}", p.number), Style::default().fg(MOCHA.overlay1)));
+    top.push(Span::raw(" "));
+    top.push(Span::styled(
+        truncate(&p.title, 70),
+        Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD),
+    ));
+    if p.draft {
+        top.push(Span::raw(" "));
+        top.push(Span::styled("[D]", Style::default().fg(MOCHA.overlay1)));
+    }
+
+    let mut meta: Vec<Span> = Vec::new();
+    if show_repo {
+        meta.push(Span::styled(
+            p.repo_full_name.clone(),
+            Style::default().fg(MOCHA.lavender),
+        ));
+        meta.push(Span::raw("  "));
+    }
+    meta.push(Span::styled(p.author.clone(), Style::default().fg(MOCHA.subtext0)));
+    meta.push(Span::raw(" • "));
+    meta.push(Span::styled(relative_time(p.updated_at), MOCHA.dim()));
+    meta.push(Span::raw(" "));
+    meta.push(ci_badge(p.ci_state));
+    meta.push(Span::raw(" "));
+    meta.push(review_badge(p.review_state));
+
+    ListItem::new(vec![Line::from(top), Line::from(meta)])
+}
+
+pub fn ci_badge(s: CiState) -> Span<'static> {
+    let style = match s {
+        CiState::Success => Style::default().fg(MOCHA.green),
+        CiState::Failure => Style::default().fg(MOCHA.red),
+        CiState::Pending => Style::default().fg(MOCHA.yellow),
+        CiState::None => Style::default().fg(MOCHA.overlay0),
+    };
+    Span::styled(s.icon(), style)
+}
+
+pub fn review_badge(s: ReviewState) -> Span<'static> {
+    let style = match s {
+        ReviewState::Approved => Style::default().fg(MOCHA.green),
+        ReviewState::ChangesRequested => Style::default().fg(MOCHA.red),
+        ReviewState::ReviewRequested => Style::default().fg(MOCHA.peach),
+        ReviewState::Commented => Style::default().fg(MOCHA.subtext0),
+        ReviewState::None => Style::default().fg(MOCHA.overlay0),
+    };
+    Span::styled(s.icon(), style)
+}
+
+fn render_issue_list(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
+    let issues = &app.tab().issues;
+    let filtered = app.filtered_issue_indices();
+    if issues.is_empty() {
+        let msg = if loaded { "no open issues" } else { "Loading issues…" };
+        f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), area);
+        return;
+    }
+    if filtered.is_empty() {
+        f.render_widget(
+            Paragraph::new(Text::from("no matches").style(MOCHA.dim())),
+            area,
+        );
+        return;
+    }
+    let items: Vec<ListItem> = filtered
+        .iter()
+        .filter_map(|&i| issues.get(i))
+        .map(issue_item)
+        .collect();
+    let mut state = ListState::default();
+    let pos = filtered.iter().position(|&i| i == app.tab().issue_idx).unwrap_or(0);
+    state.select(Some(pos.min(filtered.len().saturating_sub(1))));
+    let list = List::new(items)
+        .highlight_style(MOCHA.selected())
+        .highlight_symbol(if app.tab().pane == Pane::Middle { "▎ " } else { "  " });
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn issue_item(i: &Issue) -> ListItem<'static> {
+    let mut top: Vec<Span> = vec![
+        Span::styled(format!("#{:<5}", i.number), Style::default().fg(MOCHA.overlay1)),
+        Span::raw(" "),
+        Span::styled(
+            truncate(&i.title, 70),
+            Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let mut shown = 0;
+    for label in &i.labels {
+        if shown >= 3 {
+            top.push(Span::styled(format!(" +{}", i.labels.len() - shown), MOCHA.dim()));
+            break;
+        }
+        top.push(Span::raw(" "));
+        top.push(Span::styled(
+            format!("[{}]", label),
+            Style::default().fg(MOCHA.lavender),
+        ));
+        shown += 1;
+    }
+    let meta = vec![
+        Span::styled(i.author.clone(), Style::default().fg(MOCHA.subtext0)),
+        Span::raw(" • "),
+        Span::styled(relative_time(i.updated_at), MOCHA.dim()),
+        Span::raw(" • "),
+        Span::styled(format!("{} comments", i.comments_count), MOCHA.dim()),
+    ];
+    ListItem::new(vec![Line::from(top), Line::from(meta)])
+}
+
+fn render_readme(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
+    if app.tab().readme.trim().is_empty() {
+        let msg = if loaded {
+            "no README found"
+        } else {
+            "Loading README…"
+        };
+        f.render_widget(
+            Paragraph::new(Text::from(msg).style(MOCHA.dim())),
+            area,
+        );
+        return;
+    }
+    let lines = markdown::render(&app.tab().readme);
+    let total = lines.len() as u16;
+    let visible = area.height.saturating_sub(1);
+    let max_scroll = total.saturating_sub(visible);
+    app.tab().readme_max_scroll.set(max_scroll);
+    let scroll = app.tab().readme_scroll.min(max_scroll);
+    let p = Paragraph::new(lines)
+        .style(MOCHA.fg())
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0));
+    f.render_widget(p, area);
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max - 1).collect();
+    format!("{}…", cut)
+}
+
+pub fn relative_time(d: Option<DateTime<Utc>>) -> String {
+    let Some(d) = d else { return "—".into() };
+    let now = Utc::now();
+    let secs = (now - d).num_seconds().max(0);
+    if secs < 60 {
+        format!("{}s", secs)
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h", secs / 3600)
+    } else if secs < 30 * 86400 {
+        format!("{}d", secs / 86400)
+    } else if secs < 365 * 86400 {
+        format!("{}mo", secs / (30 * 86400))
+    } else {
+        format!("{}y", secs / (365 * 86400))
+    }
+}

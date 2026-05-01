@@ -1,0 +1,546 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use tokio::sync::Mutex;
+
+use crate::error::Result;
+use crate::models::{CiState, Issue, PullRequest, Readme, Repo, ReviewState, Section};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS repos (
+    id INTEGER PRIMARY KEY,
+    owner TEXT NOT NULL,
+    name TEXT NOT NULL,
+    default_branch TEXT NOT NULL DEFAULT 'main',
+    is_private INTEGER NOT NULL DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0,
+    section TEXT NOT NULL DEFAULT 'active',
+    pushed_at TEXT,
+    updated_at TEXT,
+    last_activity_at TEXT,
+    open_pr_count INTEGER NOT NULL DEFAULT 0,
+    open_issue_count INTEGER NOT NULL DEFAULT 0,
+    score REAL NOT NULL DEFAULT 0,
+    etag TEXT,
+    fetched_at TEXT,
+    UNIQUE(owner, name)
+);
+CREATE INDEX IF NOT EXISTS repos_section_score ON repos (section, score DESC);
+
+CREATE TABLE IF NOT EXISTS pull_requests (
+    id INTEGER PRIMARY KEY,
+    repo_id INTEGER NOT NULL,
+    number INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    author TEXT NOT NULL,
+    state TEXT NOT NULL,
+    draft INTEGER NOT NULL DEFAULT 0,
+    mergeable TEXT,
+    ci_state TEXT NOT NULL DEFAULT 'none',
+    review_state TEXT NOT NULL DEFAULT 'none',
+    head_ref TEXT NOT NULL DEFAULT '',
+    base_ref TEXT NOT NULL DEFAULT '',
+    additions INTEGER,
+    deletions INTEGER,
+    changed_files INTEGER,
+    comments_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT,
+    body TEXT,
+    etag TEXT,
+    fetched_at TEXT,
+    UNIQUE(repo_id, number),
+    FOREIGN KEY (repo_id) REFERENCES repos(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS pr_repo_state ON pull_requests (repo_id, state);
+CREATE INDEX IF NOT EXISTS pr_repo_updated ON pull_requests (repo_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS issues (
+    id INTEGER PRIMARY KEY,
+    repo_id INTEGER NOT NULL,
+    number INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    author TEXT NOT NULL,
+    state TEXT NOT NULL,
+    labels TEXT NOT NULL DEFAULT '[]',
+    comments_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT,
+    body TEXT,
+    etag TEXT,
+    fetched_at TEXT,
+    UNIQUE(repo_id, number),
+    FOREIGN KEY (repo_id) REFERENCES repos(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS issue_repo_state ON issues (repo_id, state);
+
+CREATE TABLE IF NOT EXISTS readmes (
+    repo_id INTEGER PRIMARY KEY,
+    content TEXT NOT NULL DEFAULT '',
+    etag TEXT,
+    fetched_at TEXT,
+    FOREIGN KEY (repo_id) REFERENCES repos(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS sync_log (
+    resource TEXT PRIMARY KEY,
+    last_synced_at TEXT,
+    last_status TEXT
+);
+
+CREATE TABLE IF NOT EXISTS kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#;
+
+#[derive(Clone)]
+pub struct Cache {
+    inner: Arc<Mutex<Connection>>,
+}
+
+impl Cache {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.exists() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Cache { inner: Arc::new(Mutex::new(conn)) })
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Cache { inner: Arc::new(Mutex::new(conn)) })
+    }
+
+    pub async fn list_repos(&self) -> Result<Vec<Repo>> {
+        let conn = self.inner.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT id, owner, name, default_branch, is_private, starred, section,
+                    pushed_at, updated_at, last_activity_at, open_pr_count, open_issue_count, score
+             FROM repos
+             ORDER BY
+               CASE section WHEN 'active' THEN 0 WHEN 'org' THEN 1 WHEN 'starred' THEN 2 ELSE 3 END,
+               score DESC,
+               lower(owner||'/'||name) ASC",
+        )?;
+        let rows = stmt.query_map([], repo_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub async fn upsert_repos(&self, repos: &[Repo]) -> Result<()> {
+        let mut conn = self.inner.lock().await;
+        let tx = conn.transaction()?;
+        for r in repos {
+            tx.execute(
+                "INSERT INTO repos
+                    (id, owner, name, default_branch, is_private, starred, section,
+                     pushed_at, updated_at, last_activity_at,
+                     open_pr_count, open_issue_count, score, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(id) DO UPDATE SET
+                    owner=excluded.owner,
+                    name=excluded.name,
+                    default_branch=excluded.default_branch,
+                    is_private=excluded.is_private,
+                    starred=excluded.starred,
+                    section=excluded.section,
+                    pushed_at=excluded.pushed_at,
+                    updated_at=excluded.updated_at,
+                    last_activity_at=excluded.last_activity_at,
+                    open_pr_count=excluded.open_pr_count,
+                    open_issue_count=excluded.open_issue_count,
+                    score=excluded.score,
+                    fetched_at=excluded.fetched_at",
+                params![
+                    r.id,
+                    r.owner,
+                    r.name,
+                    r.default_branch,
+                    r.is_private as i64,
+                    r.starred as i64,
+                    section_str(r.section),
+                    r.pushed_at.map(|d| d.to_rfc3339()),
+                    r.updated_at.map(|d| d.to_rfc3339()),
+                    r.last_activity_at.map(|d| d.to_rfc3339()),
+                    r.open_pr_count,
+                    r.open_issue_count,
+                    r.score,
+                    Utc::now().to_rfc3339(),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub async fn list_prs(&self, repo_id: i64) -> Result<Vec<PullRequest>> {
+        let conn = self.inner.lock().await;
+        let full_name = repo_full_name(&conn, repo_id)?.unwrap_or_default();
+        let mut stmt = conn.prepare(
+            "SELECT id, repo_id, number, title, author, state, draft, mergeable,
+                    ci_state, review_state, head_ref, base_ref,
+                    additions, deletions, changed_files, comments_count, updated_at, body
+             FROM pull_requests
+             WHERE repo_id = ?1 AND state = 'open'
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![repo_id], |r| pr_from_row(r, &full_name))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub async fn list_all_open_prs(&self) -> Result<Vec<PullRequest>> {
+        let conn = self.inner.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.repo_id, p.number, p.title, p.author, p.state, p.draft, p.mergeable,
+                    p.ci_state, p.review_state, p.head_ref, p.base_ref,
+                    p.additions, p.deletions, p.changed_files, p.comments_count, p.updated_at, p.body,
+                    r.owner, r.name
+             FROM pull_requests p
+             JOIN repos r ON r.id = p.repo_id
+             WHERE p.state = 'open' AND r.section IN ('active', 'org')
+             ORDER BY p.updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let owner: String = row.get(18)?;
+            let name: String = row.get(19)?;
+            let full = format!("{}/{}", owner, name);
+            pr_from_row(row, &full)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub async fn upsert_prs(&self, repo_id: i64, prs: &[PullRequest]) -> Result<()> {
+        let mut conn = self.inner.lock().await;
+        let tx = conn.transaction()?;
+        for p in prs {
+            tx.execute(
+                "INSERT INTO pull_requests
+                    (id, repo_id, number, title, author, state, draft, mergeable,
+                     ci_state, review_state, head_ref, base_ref,
+                     additions, deletions, changed_files, comments_count, updated_at, body, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                 ON CONFLICT(id) DO UPDATE SET
+                    title=excluded.title,
+                    author=excluded.author,
+                    state=excluded.state,
+                    draft=excluded.draft,
+                    mergeable=excluded.mergeable,
+                    ci_state=excluded.ci_state,
+                    review_state=excluded.review_state,
+                    head_ref=excluded.head_ref,
+                    base_ref=excluded.base_ref,
+                    additions=COALESCE(excluded.additions, pull_requests.additions),
+                    deletions=COALESCE(excluded.deletions, pull_requests.deletions),
+                    changed_files=COALESCE(excluded.changed_files, pull_requests.changed_files),
+                    comments_count=excluded.comments_count,
+                    updated_at=excluded.updated_at,
+                    body=COALESCE(excluded.body, pull_requests.body),
+                    fetched_at=excluded.fetched_at",
+                params![
+                    p.id,
+                    repo_id,
+                    p.number,
+                    p.title,
+                    p.author,
+                    p.state,
+                    p.draft as i64,
+                    p.mergeable,
+                    p.ci_state.as_str(),
+                    review_state_str(p.review_state),
+                    p.head_ref,
+                    p.base_ref,
+                    p.additions,
+                    p.deletions,
+                    p.changed_files,
+                    p.comments_count,
+                    p.updated_at.map(|d| d.to_rfc3339()),
+                    p.body,
+                    Utc::now().to_rfc3339(),
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE repos SET open_pr_count = (
+                SELECT COUNT(*) FROM pull_requests WHERE repo_id = ?1 AND state = 'open'
+             ) WHERE id = ?1",
+            params![repo_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub async fn list_issues(&self, repo_id: i64) -> Result<Vec<Issue>> {
+        let conn = self.inner.lock().await;
+        let full_name = repo_full_name(&conn, repo_id)?.unwrap_or_default();
+        let mut stmt = conn.prepare(
+            "SELECT id, repo_id, number, title, author, state, labels, comments_count, updated_at, body
+             FROM issues
+             WHERE repo_id = ?1 AND state = 'open'
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![repo_id], |r| issue_from_row(r, &full_name))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub async fn upsert_issues(&self, repo_id: i64, issues: &[Issue]) -> Result<()> {
+        let mut conn = self.inner.lock().await;
+        let tx = conn.transaction()?;
+        for i in issues {
+            tx.execute(
+                "INSERT INTO issues
+                    (id, repo_id, number, title, author, state, labels, comments_count, updated_at, body, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                    title=excluded.title,
+                    author=excluded.author,
+                    state=excluded.state,
+                    labels=excluded.labels,
+                    comments_count=excluded.comments_count,
+                    updated_at=excluded.updated_at,
+                    body=COALESCE(excluded.body, issues.body),
+                    fetched_at=excluded.fetched_at",
+                params![
+                    i.id,
+                    repo_id,
+                    i.number,
+                    i.title,
+                    i.author,
+                    i.state,
+                    serde_json::to_string(&i.labels).unwrap_or_else(|_| "[]".into()),
+                    i.comments_count,
+                    i.updated_at.map(|d| d.to_rfc3339()),
+                    i.body,
+                    Utc::now().to_rfc3339(),
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE repos SET open_issue_count = (
+                SELECT COUNT(*) FROM issues WHERE repo_id = ?1 AND state = 'open'
+             ) WHERE id = ?1",
+            params![repo_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub async fn get_readme(&self, repo_id: i64) -> Result<Option<Readme>> {
+        let conn = self.inner.lock().await;
+        let row = conn
+            .query_row(
+                "SELECT repo_id, content, fetched_at FROM readmes WHERE repo_id = ?1",
+                params![repo_id],
+                |r| {
+                    let id: i64 = r.get(0)?;
+                    let content: String = r.get(1)?;
+                    let fetched: String = r.get(2)?;
+                    Ok((id, content, fetched))
+                },
+            )
+            .optional()?;
+        Ok(row.map(|(id, c, f)| Readme {
+            repo_id: id,
+            content: c,
+            fetched_at: parse_dt(&f).unwrap_or_else(Utc::now),
+        }))
+    }
+
+    pub async fn upsert_readme(&self, repo_id: i64, content: &str) -> Result<()> {
+        let conn = self.inner.lock().await;
+        conn.execute(
+            "INSERT INTO readmes (repo_id, content, fetched_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(repo_id) DO UPDATE SET content=excluded.content, fetched_at=excluded.fetched_at",
+            params![repo_id, content, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub async fn record_sync(&self, resource: &str, status: &str) -> Result<()> {
+        let conn = self.inner.lock().await;
+        conn.execute(
+            "INSERT INTO sync_log (resource, last_synced_at, last_status)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(resource) DO UPDATE SET last_synced_at=excluded.last_synced_at, last_status=excluded.last_status",
+            params![resource, Utc::now().to_rfc3339(), status],
+        )?;
+        Ok(())
+    }
+}
+
+fn section_str(s: Section) -> &'static str {
+    match s {
+        Section::Active => "active",
+        Section::Org => "org",
+        Section::Starred => "starred",
+    }
+}
+
+fn section_from_str(s: &str) -> Section {
+    match s {
+        "starred" => Section::Starred,
+        "org" => Section::Org,
+        _ => Section::Active,
+    }
+}
+
+fn review_state_str(s: ReviewState) -> &'static str {
+    match s {
+        ReviewState::Approved => "approved",
+        ReviewState::ChangesRequested => "changes_requested",
+        ReviewState::ReviewRequested => "review_requested",
+        ReviewState::Commented => "commented",
+        ReviewState::None => "none",
+    }
+}
+
+fn review_state_from_str(s: &str) -> ReviewState {
+    match s {
+        "approved" => ReviewState::Approved,
+        "changes_requested" => ReviewState::ChangesRequested,
+        "review_requested" => ReviewState::ReviewRequested,
+        "commented" => ReviewState::Commented,
+        _ => ReviewState::None,
+    }
+}
+
+fn parse_dt(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
+}
+
+fn parse_opt_dt(o: Option<String>) -> Option<DateTime<Utc>> {
+    o.as_deref().and_then(parse_dt)
+}
+
+fn repo_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Repo> {
+    let id: i64 = r.get(0)?;
+    let owner: String = r.get(1)?;
+    let name: String = r.get(2)?;
+    let default_branch: String = r.get(3)?;
+    let is_private: i64 = r.get(4)?;
+    let starred: i64 = r.get(5)?;
+    let section: String = r.get(6)?;
+    let pushed_at: Option<String> = r.get(7)?;
+    let updated_at: Option<String> = r.get(8)?;
+    let last_activity_at: Option<String> = r.get(9)?;
+    let open_pr_count: i64 = r.get(10)?;
+    let open_issue_count: i64 = r.get(11)?;
+    let score: f64 = r.get(12)?;
+    Ok(Repo {
+        id,
+        owner,
+        name,
+        default_branch,
+        is_private: is_private != 0,
+        starred: starred != 0,
+        section: section_from_str(&section),
+        pushed_at: parse_opt_dt(pushed_at),
+        updated_at: parse_opt_dt(updated_at),
+        last_activity_at: parse_opt_dt(last_activity_at),
+        open_pr_count,
+        open_issue_count,
+        score,
+    })
+}
+
+fn pr_from_row(r: &rusqlite::Row<'_>, repo_full: &str) -> rusqlite::Result<PullRequest> {
+    let id: i64 = r.get(0)?;
+    let repo_id: i64 = r.get(1)?;
+    let number: i64 = r.get(2)?;
+    let title: String = r.get(3)?;
+    let author: String = r.get(4)?;
+    let state: String = r.get(5)?;
+    let draft: i64 = r.get(6)?;
+    let mergeable: Option<String> = r.get(7)?;
+    let ci_state: String = r.get(8)?;
+    let review_state: String = r.get(9)?;
+    let head_ref: String = r.get(10)?;
+    let base_ref: String = r.get(11)?;
+    let additions: Option<i64> = r.get(12)?;
+    let deletions: Option<i64> = r.get(13)?;
+    let changed_files: Option<i64> = r.get(14)?;
+    let comments_count: i64 = r.get(15)?;
+    let updated_at: Option<String> = r.get(16)?;
+    let body: Option<String> = r.get(17)?;
+    Ok(PullRequest {
+        id,
+        repo_id,
+        repo_full_name: repo_full.to_string(),
+        number,
+        title,
+        author,
+        state,
+        draft: draft != 0,
+        mergeable,
+        ci_state: CiState::from_str(&ci_state),
+        review_state: review_state_from_str(&review_state),
+        head_ref,
+        base_ref,
+        additions,
+        deletions,
+        changed_files,
+        comments_count,
+        updated_at: parse_opt_dt(updated_at),
+        body,
+    })
+}
+
+fn issue_from_row(r: &rusqlite::Row<'_>, repo_full: &str) -> rusqlite::Result<Issue> {
+    let id: i64 = r.get(0)?;
+    let repo_id: i64 = r.get(1)?;
+    let number: i64 = r.get(2)?;
+    let title: String = r.get(3)?;
+    let author: String = r.get(4)?;
+    let state: String = r.get(5)?;
+    let labels_json: String = r.get(6)?;
+    let comments_count: i64 = r.get(7)?;
+    let updated_at: Option<String> = r.get(8)?;
+    let body: Option<String> = r.get(9)?;
+    Ok(Issue {
+        id,
+        repo_id,
+        repo_full_name: repo_full.to_string(),
+        number,
+        title,
+        author,
+        state,
+        labels: serde_json::from_str(&labels_json).unwrap_or_default(),
+        comments_count,
+        updated_at: parse_opt_dt(updated_at),
+        body,
+    })
+}
+
+fn repo_full_name(conn: &Connection, repo_id: i64) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT owner||'/'||name FROM repos WHERE id = ?1",
+        params![repo_id],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+}
