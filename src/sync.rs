@@ -135,7 +135,7 @@ impl Syncer {
         include_closed: bool,
     ) -> Result<()> {
         let prs = self.gh.list_prs(owner, name, include_closed).await?;
-        self.cache.upsert_prs(repo_id, &prs, include_closed).await?;
+        self.cache.upsert_prs(repo_id, &prs, include_closed, true).await?;
         self.cache.record_sync(&format!("prs:{}", repo_id), "ok").await?;
         let _ = self.events.send(SyncEvent::PrsUpdated(repo_id)).await;
         Ok(())
@@ -183,7 +183,7 @@ impl Syncer {
         }
         for (repo_id, list) in by_repo {
             if repo_id != 0 {
-                let _ = self.cache.upsert_prs(repo_id, &list, include_closed).await;
+                let _ = self.cache.upsert_prs(repo_id, &list, include_closed, false).await;
             }
         }
         self.cache.record_sync("all_prs", "ok").await?;

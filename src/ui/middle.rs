@@ -74,18 +74,7 @@ fn render_pr_list(
     show_repo: bool,
     loaded: bool,
 ) {
-    let filtered = app.filtered_pr_indices();
-    let visible_idxs: Vec<usize> = filtered
-        .iter()
-        .copied()
-        .filter(|&i| {
-            if let Some(p) = prs.get(i) {
-                app.show_closed || p.state.eq_ignore_ascii_case("open")
-            } else {
-                false
-            }
-        })
-        .collect();
+    let visible = app.filtered_pr_indices();
     if prs.is_empty() {
         let msg = if loaded {
             "no open pull requests"
@@ -95,22 +84,22 @@ fn render_pr_list(
         f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), area);
         return;
     }
-    if visible_idxs.is_empty() {
+    if visible.is_empty() {
+        let msg = if app.show_closed { "no matches" } else { "no open pull requests" };
         f.render_widget(
-            Paragraph::new(Text::from("no matches").style(MOCHA.dim())),
+            Paragraph::new(Text::from(msg).style(MOCHA.dim())),
             area,
         );
         return;
     }
-    let items: Vec<ListItem> = visible_idxs
+    let items: Vec<ListItem> = visible
         .iter()
         .filter_map(|&i| prs.get(i))
         .map(|p| pr_item(p, show_repo))
         .collect();
-    let filtered = visible_idxs;
     let mut state = ListState::default();
-    let pos = filtered.iter().position(|&i| i == idx).unwrap_or(0);
-    state.select(Some(pos.min(filtered.len().saturating_sub(1))));
+    let pos = visible.iter().position(|&i| i == idx).unwrap_or(0);
+    state.select(Some(pos.min(visible.len().saturating_sub(1))));
     let list = List::new(items)
         .highlight_style(MOCHA.selected())
         .highlight_symbol(if app.tab().pane == Pane::Middle { "▎ " } else { "  " });
@@ -182,39 +171,28 @@ pub fn review_badge(s: ReviewState) -> Span<'static> {
 
 fn render_issue_list(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
     let issues = &app.tab().issues;
-    let filtered = app.filtered_issue_indices();
-    let visible_idxs: Vec<usize> = filtered
-        .iter()
-        .copied()
-        .filter(|&i| {
-            if let Some(it) = issues.get(i) {
-                app.show_closed || it.state.eq_ignore_ascii_case("open")
-            } else {
-                false
-            }
-        })
-        .collect();
+    let visible = app.filtered_issue_indices();
     if issues.is_empty() {
         let msg = if loaded { "no open issues" } else { "Loading issues…" };
         f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), area);
         return;
     }
-    if visible_idxs.is_empty() {
+    if visible.is_empty() {
+        let msg = if app.show_closed { "no matches" } else { "no open issues" };
         f.render_widget(
-            Paragraph::new(Text::from("no matches").style(MOCHA.dim())),
+            Paragraph::new(Text::from(msg).style(MOCHA.dim())),
             area,
         );
         return;
     }
-    let items: Vec<ListItem> = visible_idxs
+    let items: Vec<ListItem> = visible
         .iter()
         .filter_map(|&i| issues.get(i))
         .map(issue_item)
         .collect();
-    let filtered = visible_idxs;
     let mut state = ListState::default();
-    let pos = filtered.iter().position(|&i| i == app.tab().issue_idx).unwrap_or(0);
-    state.select(Some(pos.min(filtered.len().saturating_sub(1))));
+    let pos = visible.iter().position(|&i| i == app.tab().issue_idx).unwrap_or(0);
+    state.select(Some(pos.min(visible.len().saturating_sub(1))));
     let list = List::new(items)
         .highlight_style(MOCHA.selected())
         .highlight_symbol(if app.tab().pane == Pane::Middle { "▎ " } else { "  " });

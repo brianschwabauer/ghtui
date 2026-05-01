@@ -74,7 +74,10 @@ pub fn render_pr(
 
     let (scroll, max) = clamp_scroll(app.tab().detail_scroll, &lines, area.width, area.height);
     app.tab().detail_max_scroll.set(max);
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0));
+    let p = Paragraph::new(lines)
+        .style(Style::default().fg(MOCHA.text).bg(MOCHA.mantle))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0));
     f.render_widget(p, area);
 }
 
@@ -159,7 +162,10 @@ pub fn render_issue(
 
     let (scroll, max) = clamp_scroll(app.tab().detail_scroll, &lines, area.width, area.height);
     app.tab().detail_max_scroll.set(max);
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0));
+    let p = Paragraph::new(lines)
+        .style(Style::default().fg(MOCHA.text).bg(MOCHA.mantle))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0));
     f.render_widget(p, area);
 }
 

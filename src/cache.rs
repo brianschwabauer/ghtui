@@ -269,28 +269,31 @@ impl Cache {
         repo_id: i64,
         prs: &[PullRequest],
         include_closed: bool,
+        reconcile: bool,
     ) -> Result<()> {
         let mut conn = self.inner.lock().await;
         let tx = conn.transaction()?;
-        let keep: std::collections::HashSet<i64> = prs.iter().map(|p| p.id).collect();
-        let mut to_delete: Vec<i64> = Vec::new();
-        {
-            let sql = if include_closed {
-                "SELECT id FROM pull_requests WHERE repo_id = ?1"
-            } else {
-                "SELECT id FROM pull_requests WHERE repo_id = ?1 AND state = 'open'"
-            };
-            let mut stmt = tx.prepare(sql)?;
-            let rows = stmt.query_map(params![repo_id], |r| r.get::<_, i64>(0))?;
-            for row in rows {
-                let id = row?;
-                if !keep.contains(&id) {
-                    to_delete.push(id);
+        if reconcile {
+            let keep: std::collections::HashSet<i64> = prs.iter().map(|p| p.id).collect();
+            let mut to_delete: Vec<i64> = Vec::new();
+            {
+                let sql = if include_closed {
+                    "SELECT id FROM pull_requests WHERE repo_id = ?1"
+                } else {
+                    "SELECT id FROM pull_requests WHERE repo_id = ?1 AND state = 'open'"
+                };
+                let mut stmt = tx.prepare(sql)?;
+                let rows = stmt.query_map(params![repo_id], |r| r.get::<_, i64>(0))?;
+                for row in rows {
+                    let id = row?;
+                    if !keep.contains(&id) {
+                        to_delete.push(id);
+                    }
                 }
             }
-        }
-        for id in to_delete {
-            tx.execute("DELETE FROM pull_requests WHERE id = ?1", params![id])?;
+            for id in to_delete {
+                tx.execute("DELETE FROM pull_requests WHERE id = ?1", params![id])?;
+            }
         }
         for p in prs {
             tx.execute(

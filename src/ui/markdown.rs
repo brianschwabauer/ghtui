@@ -149,6 +149,7 @@ pub fn render(md: &str) -> Vec<Line<'static>> {
                 _ => {}
             },
             Event::Text(text) => {
+                let text = sanitize(&text);
                 if in_code_block {
                     let cb_style = Style::default().fg(MOCHA.green).bg(MOCHA.surface0);
                     for (i, line) in text.split('\n').enumerate() {
@@ -162,14 +163,14 @@ pub fn render(md: &str) -> Vec<Line<'static>> {
                     if current.is_empty() {
                         current.push(Span::styled(prefix, Style::default().fg(MOCHA.overlay1)));
                     }
-                    current.push(Span::styled(text.to_string(), Style::default().fg(MOCHA.subtext0)));
+                    current.push(Span::styled(text, Style::default().fg(MOCHA.subtext0)));
                 } else {
-                    current.push(Span::styled(text.to_string(), style));
+                    current.push(Span::styled(text, style));
                 }
             }
             Event::Code(code) => {
                 current.push(Span::styled(
-                    format!(" {} ", code),
+                    format!(" {} ", sanitize(&code)),
                     Style::default().fg(MOCHA.green).bg(MOCHA.surface0),
                 ));
             }
@@ -210,4 +211,18 @@ pub fn render(md: &str) -> Vec<Line<'static>> {
 
 fn base_style() -> Style {
     Style::default().fg(MOCHA.text)
+}
+
+fn sanitize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' => {}
+            '\t' => out.push_str("    "),
+            '\n' => out.push('\n'),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
 }

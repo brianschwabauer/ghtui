@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -135,6 +135,17 @@ pub enum InputKind {
 }
 
 #[derive(Debug, Clone)]
+pub enum PendingAction {
+    Merge { pr: PullRequest, method: MergeMethodChoice },
+    Close(Target),
+    Reopen(Target),
+    Approve(PullRequest),
+    Comment { target: Target, body: String },
+    RequestChanges { pr: PullRequest, body: String },
+    Rename { target: Target, title: String },
+}
+
+#[derive(Debug, Clone)]
 pub struct Tab {
     pub repos: Vec<Repo>,
     pub repo_idx: usize,
@@ -156,6 +167,8 @@ pub struct Tab {
     pub prs_loaded: HashSet<i64>,
     pub issues_loaded: HashSet<i64>,
     pub readme_loaded: HashSet<i64>,
+    pub pr_selection: HashMap<Option<i64>, i64>,
+    pub issue_selection: HashMap<i64, i64>,
 }
 
 impl Tab {
@@ -181,6 +194,8 @@ impl Tab {
             prs_loaded: HashSet::new(),
             issues_loaded: HashSet::new(),
             readme_loaded: HashSet::new(),
+            pr_selection: HashMap::new(),
+            issue_selection: HashMap::new(),
         }
     }
 
@@ -202,6 +217,69 @@ impl Tab {
 
     pub fn current_issue(&self) -> Option<&Issue> {
         self.issues.get(self.issue_idx)
+    }
+}
+
+fn replace_prs_preserving_selection(tab: &mut Tab, new_prs: Vec<PullRequest>) {
+    let prev_id = tab.prs.get(tab.pr_idx).map(|p| p.id);
+    tab.prs = new_prs;
+    if let Some(id) = prev_id {
+        if let Some(i) = tab.prs.iter().position(|p| p.id == id) {
+            tab.pr_idx = i;
+            return;
+        }
+    }
+    if tab.pr_idx >= tab.prs.len() {
+        tab.pr_idx = tab.prs.len().saturating_sub(1);
+    }
+}
+
+fn replace_all_prs_preserving_selection(tab: &mut Tab, new_prs: Vec<PullRequest>) {
+    let in_all = tab.is_all_view();
+    let prev_id = if in_all { tab.all_prs.get(tab.pr_idx).map(|p| p.id) } else { None };
+    tab.all_prs = new_prs;
+    if in_all {
+        if let Some(id) = prev_id {
+            if let Some(i) = tab.all_prs.iter().position(|p| p.id == id) {
+                tab.pr_idx = i;
+                return;
+            }
+        }
+        if tab.pr_idx >= tab.all_prs.len() {
+            tab.pr_idx = tab.all_prs.len().saturating_sub(1);
+        }
+    }
+}
+
+fn replace_issues_preserving_selection(tab: &mut Tab, new_issues: Vec<Issue>) {
+    let prev_id = tab.issues.get(tab.issue_idx).map(|i| i.id);
+    tab.issues = new_issues;
+    if let Some(id) = prev_id {
+        if let Some(i) = tab.issues.iter().position(|x| x.id == id) {
+            tab.issue_idx = i;
+            return;
+        }
+    }
+    if tab.issue_idx >= tab.issues.len() {
+        tab.issue_idx = tab.issues.len().saturating_sub(1);
+    }
+}
+
+fn replace_repos_preserving_selection(tab: &mut Tab, new_repos: Vec<Repo>) {
+    let prev_id = if tab.repo_idx > 0 {
+        tab.repos.get(tab.repo_idx - 1).map(|r| r.id)
+    } else {
+        None
+    };
+    tab.repos = new_repos;
+    if let Some(id) = prev_id {
+        if let Some(pos) = tab.repos.iter().position(|r| r.id == id) {
+            tab.repo_idx = pos + 1;
+            return;
+        }
+    }
+    if tab.repo_idx > tab.repos.len() {
+        tab.repo_idx = 0;
     }
 }
 
@@ -236,6 +314,7 @@ pub struct App {
 
     pub should_quit: bool,
     pub pending_suspend: Option<SuspendCommand>,
+    pub pending_action: Option<PendingAction>,
     pub cd_file: Option<std::path::PathBuf>,
     pub show_closed: bool,
 }
@@ -291,6 +370,7 @@ impl App {
             input_buffer: String::new(),
             should_quit: false,
             pending_suspend: None,
+            pending_action: None,
             cd_file,
             show_closed: false,
         })
@@ -315,10 +395,7 @@ impl App {
             SyncEvent::ReposUpdated => {
                 let repos = self.cache.list_repos().await?;
                 for tab in self.tabs.iter_mut() {
-                    tab.repos = repos.clone();
-                    if tab.repo_idx > tab.repos.len() {
-                        tab.repo_idx = 0;
-                    }
+                    replace_repos_preserving_selection(tab, repos.clone());
                     tab.repos_loaded = true;
                 }
                 self.refresh_current_view().await?;
@@ -331,11 +408,8 @@ impl App {
                 let matches = self.tab().current_repo().map(|r| r.id == repo_id).unwrap_or(false);
                 self.refresh_detail_from(&prs, None);
                 if matches {
-                    let tab = self.tab_mut();
-                    tab.prs = prs;
-                    if tab.pr_idx >= tab.prs.len() {
-                        tab.pr_idx = tab.prs.len().saturating_sub(1);
-                    }
+                    replace_prs_preserving_selection(self.tab_mut(), prs);
+                    self.snap_pr_to_visible();
                 }
             }
             SyncEvent::IssuesUpdated(repo_id) => {
@@ -346,11 +420,8 @@ impl App {
                 let matches = self.tab().current_repo().map(|r| r.id == repo_id).unwrap_or(false);
                 self.refresh_detail_from(&[], Some(&issues));
                 if matches {
-                    let tab = self.tab_mut();
-                    tab.issues = issues;
-                    if tab.issue_idx >= tab.issues.len() {
-                        tab.issue_idx = tab.issues.len().saturating_sub(1);
-                    }
+                    replace_issues_preserving_selection(self.tab_mut(), issues);
+                    self.snap_issue_to_visible();
                 }
             }
             SyncEvent::ReadmeUpdated(repo_id) => {
@@ -387,9 +458,14 @@ impl App {
             SyncEvent::AllPrsUpdated => {
                 let prs = self.cache.list_all_open_prs().await?;
                 self.refresh_detail_from(&prs, None);
-                let tab = self.tab_mut();
-                tab.all_prs = prs;
-                tab.all_prs_loaded = true;
+                {
+                    let tab = self.tab_mut();
+                    replace_all_prs_preserving_selection(tab, prs);
+                    tab.all_prs_loaded = true;
+                }
+                if self.tab().is_all_view() {
+                    self.snap_pr_to_visible();
+                }
             }
             SyncEvent::Error(msg) => {
                 self.last_error = Some(msg);
@@ -419,11 +495,14 @@ impl App {
     pub async fn refresh_current_view(&mut self) -> Result<()> {
         if self.tab().is_all_view() {
             let prs = self.cache.list_all_open_prs().await?;
-            let tab = self.tab_mut();
-            if !prs.is_empty() {
-                tab.all_prs_loaded = true;
+            {
+                let tab = self.tab_mut();
+                if !prs.is_empty() {
+                    tab.all_prs_loaded = true;
+                }
+                replace_all_prs_preserving_selection(tab, prs);
             }
-            tab.all_prs = prs;
+            self.snap_pr_to_visible();
             return Ok(());
         }
         let Some(repo) = self.tab().current_repo().cloned() else { return Ok(()) };
@@ -431,25 +510,25 @@ impl App {
         match view {
             RepoView::Prs => {
                 let prs = self.cache.list_prs(repo.id).await?;
-                let tab = self.tab_mut();
-                if !prs.is_empty() {
-                    tab.prs_loaded.insert(repo.id);
+                {
+                    let tab = self.tab_mut();
+                    if !prs.is_empty() {
+                        tab.prs_loaded.insert(repo.id);
+                    }
+                    replace_prs_preserving_selection(tab, prs);
                 }
-                tab.prs = prs;
-                if tab.pr_idx >= tab.prs.len() {
-                    tab.pr_idx = tab.prs.len().saturating_sub(1);
-                }
+                self.snap_pr_to_visible();
             }
             RepoView::Issues => {
                 let issues = self.cache.list_issues(repo.id).await?;
-                let tab = self.tab_mut();
-                if !issues.is_empty() {
-                    tab.issues_loaded.insert(repo.id);
+                {
+                    let tab = self.tab_mut();
+                    if !issues.is_empty() {
+                        tab.issues_loaded.insert(repo.id);
+                    }
+                    replace_issues_preserving_selection(tab, issues);
                 }
-                tab.issues = issues;
-                if tab.issue_idx >= tab.issues.len() {
-                    tab.issue_idx = tab.issues.len().saturating_sub(1);
-                }
+                self.snap_issue_to_visible();
             }
             RepoView::Readme => {
                 let readme = self.cache.get_readme(repo.id).await?;
@@ -632,7 +711,8 @@ impl App {
             }
             (KeyCode::Char('a'), _) if self.tab().pane == Pane::Middle => {
                 if let Some(pr) = self.target_pr().filter(|p| is_open(&p.state)) {
-                    self.do_approve(&pr).await?;
+                    self.flash(&format!("approving #{}…", pr.number));
+                    self.pending_action = Some(PendingAction::Approve(pr));
                 }
             }
             (KeyCode::Char('A'), _) if self.tab().pane == Pane::Middle => {
@@ -660,7 +740,8 @@ impl App {
             }
             (KeyCode::Char('U'), _) if self.tab().pane == Pane::Middle => {
                 if let Some(t) = self.target_any().filter(|t| is_closed_not_merged(target_state(t))) {
-                    self.do_reopen(&t).await?;
+                    self.flash(&format!("reopening #{}…", t.number()));
+                    self.pending_action = Some(PendingAction::Reopen(t));
                 }
             }
             (KeyCode::Char('r'), _) if self.tab().pane == Pane::Middle => {
@@ -710,7 +791,8 @@ impl App {
             }
             (KeyCode::Char('a'), _) => {
                 if let Some(pr) = self.target_pr().filter(|p| is_open(&p.state)) {
-                    self.do_approve(&pr).await?;
+                    self.flash(&format!("approving #{}…", pr.number));
+                    self.pending_action = Some(PendingAction::Approve(pr));
                 }
             }
             (KeyCode::Char('A'), _) => {
@@ -740,7 +822,8 @@ impl App {
             }
             (KeyCode::Char('U'), _) => {
                 if let Some(t) = self.target_any().filter(|t| is_closed_not_merged(target_state(t))) {
-                    self.do_reopen(&t).await?;
+                    self.flash(&format!("reopening #{}…", t.number()));
+                    self.pending_action = Some(PendingAction::Reopen(t));
                 }
             }
             _ => {}
@@ -845,21 +928,15 @@ impl App {
             KeyCode::Char('n') | KeyCode::Char('N') => self.overlay = Overlay::None,
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 self.overlay = Overlay::None;
-                match kind {
-                    ConfirmKind::Merge { pr, method } => self.do_merge(&pr, method).await?,
-                    ConfirmKind::Close { target, .. } => self.do_close(&target).await?,
-                }
+                self.queue_confirm_action(kind);
             }
             KeyCode::Enter => {
-                match kind {
-                    ConfirmKind::Merge { pr, method } => {
-                        self.overlay = Overlay::None;
-                        self.do_merge(&pr, method).await?;
-                    }
-                    ConfirmKind::Close { target, choice } => {
-                        self.overlay = Overlay::None;
+                self.overlay = Overlay::None;
+                match &kind {
+                    ConfirmKind::Merge { .. } => self.queue_confirm_action(kind),
+                    ConfirmKind::Close { choice, .. } => {
                         if matches!(choice, ConfirmChoice::Yes) {
-                            self.do_close(&target).await?;
+                            self.queue_confirm_action(kind);
                         }
                     }
                 }
@@ -918,6 +995,19 @@ impl App {
         Ok(())
     }
 
+    fn queue_confirm_action(&mut self, kind: ConfirmKind) {
+        match kind {
+            ConfirmKind::Merge { pr, method } => {
+                self.flash(&format!("merging #{} ({})…", pr.number, method.label()));
+                self.pending_action = Some(PendingAction::Merge { pr, method });
+            }
+            ConfirmKind::Close { target, .. } => {
+                self.flash(&format!("closing #{}…", target.number()));
+                self.pending_action = Some(PendingAction::Close(target));
+            }
+        }
+    }
+
     async fn handle_input_key(&mut self, k: KeyEvent, kind: InputKind) -> Result<()> {
         match k.code {
             KeyCode::Esc => {
@@ -928,9 +1018,24 @@ impl App {
                 let body = std::mem::take(&mut self.input_buffer);
                 self.overlay = Overlay::None;
                 match kind {
-                    InputKind::Comment(t) => self.do_comment(&t, &body).await?,
-                    InputKind::RequestChanges(pr) => self.do_request_changes(&pr, &body).await?,
-                    InputKind::Rename(t) => self.do_rename(&t, &body).await?,
+                    InputKind::Comment(t) => {
+                        if !body.trim().is_empty() {
+                            self.flash(&format!("commenting on #{}…", t.number()));
+                            self.pending_action = Some(PendingAction::Comment { target: t, body });
+                        }
+                    }
+                    InputKind::RequestChanges(pr) => {
+                        self.flash(&format!("requesting changes on #{}…", pr.number));
+                        self.pending_action =
+                            Some(PendingAction::RequestChanges { pr, body });
+                    }
+                    InputKind::Rename(t) => {
+                        if !body.trim().is_empty() {
+                            self.flash(&format!("renaming #{}…", t.number()));
+                            self.pending_action =
+                                Some(PendingAction::Rename { target: t, title: body });
+                        }
+                    }
                 }
             }
             KeyCode::Backspace => {
@@ -966,30 +1071,140 @@ impl App {
 
     pub fn filtered_pr_indices(&self) -> Vec<usize> {
         let list = if self.tab().is_all_view() { &self.tab().all_prs } else { &self.tab().prs };
-        let all: Vec<usize> = (0..list.len()).collect();
+        let pre: Vec<usize> = list
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| self.show_closed || p.state.eq_ignore_ascii_case("open"))
+            .map(|(i, _)| i)
+            .collect();
         if self.search_query.is_empty() || self.tab().pane != Pane::Middle {
-            return all;
+            return pre;
         }
-        fuzzy_filter(list.iter().enumerate(), &self.search_query, |(_, p)| {
-            format!("{} {} {} #{}", p.repo_full_name, p.title, p.author, p.number)
-        })
-        .into_iter()
-        .map(|(i, _)| i)
-        .collect()
+        let m = SkimMatcherV2::default().smart_case();
+        let mut scored: Vec<(usize, i64)> = pre
+            .into_iter()
+            .filter_map(|i| {
+                let p = &list[i];
+                let key = format!("{} {} {} #{}", p.repo_full_name, p.title, p.author, p.number);
+                m.fuzzy_match(&key, &self.search_query).map(|score| (i, score))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.cmp(&a.1));
+        scored.into_iter().map(|(i, _)| i).collect()
     }
 
     pub fn filtered_issue_indices(&self) -> Vec<usize> {
         let list = &self.tab().issues;
-        let all: Vec<usize> = (0..list.len()).collect();
+        let pre: Vec<usize> = list
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| self.show_closed || it.state.eq_ignore_ascii_case("open"))
+            .map(|(i, _)| i)
+            .collect();
         if self.search_query.is_empty() || self.tab().pane != Pane::Middle {
-            return all;
+            return pre;
         }
-        fuzzy_filter(list.iter().enumerate(), &self.search_query, |(_, i)| {
-            format!("{} {} #{}", i.title, i.author, i.number)
-        })
-        .into_iter()
-        .map(|(i, _)| i)
-        .collect()
+        let m = SkimMatcherV2::default().smart_case();
+        let mut scored: Vec<(usize, i64)> = pre
+            .into_iter()
+            .filter_map(|i| {
+                let it = &list[i];
+                let key = format!("{} {} #{}", it.title, it.author, it.number);
+                m.fuzzy_match(&key, &self.search_query).map(|score| (i, score))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.cmp(&a.1));
+        scored.into_iter().map(|(i, _)| i).collect()
+    }
+
+    fn current_pr_selection_key(&self) -> Option<i64> {
+        if self.tab().is_all_view() {
+            None
+        } else {
+            self.tab().current_repo().map(|r| r.id)
+        }
+    }
+
+    pub fn save_repo_selections(&mut self) {
+        let key = self.current_pr_selection_key();
+        let pr_id = self.tab().current_pr().map(|p| p.id);
+        if let Some(id) = pr_id {
+            self.tab_mut().pr_selection.insert(key, id);
+        } else {
+            self.tab_mut().pr_selection.remove(&key);
+        }
+        if let Some(repo_id) = self.tab().current_repo().map(|r| r.id) {
+            let issue_id = self.tab().current_issue().map(|i| i.id);
+            if let Some(id) = issue_id {
+                self.tab_mut().issue_selection.insert(repo_id, id);
+            } else {
+                self.tab_mut().issue_selection.remove(&repo_id);
+            }
+        }
+    }
+
+    pub fn restore_repo_selections(&mut self) {
+        let key = self.current_pr_selection_key();
+        let saved_pr_id = self.tab().pr_selection.get(&key).copied();
+        let pr_idx = if let Some(id) = saved_pr_id {
+            let list = if self.tab().is_all_view() {
+                &self.tab().all_prs
+            } else {
+                &self.tab().prs
+            };
+            list.iter().position(|p| p.id == id).unwrap_or(0)
+        } else {
+            0
+        };
+        self.tab_mut().pr_idx = pr_idx;
+
+        let issue_idx = if let Some(repo_id) = self.tab().current_repo().map(|r| r.id) {
+            let saved = self.tab().issue_selection.get(&repo_id).copied();
+            if let Some(id) = saved {
+                self.tab().issues.iter().position(|i| i.id == id).unwrap_or(0)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        self.tab_mut().issue_idx = issue_idx;
+    }
+
+    pub fn snap_pr_to_visible(&mut self) {
+        let visible = self.filtered_pr_indices();
+        let cur = self.tab().pr_idx;
+        if visible.is_empty() {
+            self.tab_mut().pr_idx = 0;
+            return;
+        }
+        if visible.contains(&cur) {
+            return;
+        }
+        let new = visible
+            .iter()
+            .copied()
+            .min_by_key(|&i| (i as isize - cur as isize).abs())
+            .unwrap_or(visible[0]);
+        self.tab_mut().pr_idx = new;
+    }
+
+    pub fn snap_issue_to_visible(&mut self) {
+        let visible = self.filtered_issue_indices();
+        let cur = self.tab().issue_idx;
+        if visible.is_empty() {
+            self.tab_mut().issue_idx = 0;
+            return;
+        }
+        if visible.contains(&cur) {
+            return;
+        }
+        let new = visible
+            .iter()
+            .copied()
+            .min_by_key(|&i| (i as isize - cur as isize).abs())
+            .unwrap_or(visible[0]);
+        self.tab_mut().issue_idx = new;
     }
 
     fn nav_repo(&mut self, delta: isize, page: bool) {
@@ -1050,8 +1265,12 @@ impl App {
     async fn move_by(&mut self, delta: isize, page: bool) -> Result<()> {
         match self.tab().pane {
             Pane::Repos => {
+                self.save_repo_selections();
                 self.nav_repo(delta, page);
                 self.refresh_current_view().await?;
+                self.restore_repo_selections();
+                self.snap_pr_to_visible();
+                self.snap_issue_to_visible();
                 self.schedule_prefetch().await;
             }
             Pane::Middle => match self.tab().view {
@@ -1071,8 +1290,12 @@ impl App {
     async fn move_top(&mut self) -> Result<()> {
         match self.tab().pane {
             Pane::Repos => {
+                self.save_repo_selections();
                 self.tab_mut().repo_idx = 0;
                 self.refresh_current_view().await?;
+                self.restore_repo_selections();
+                self.snap_pr_to_visible();
+                self.snap_issue_to_visible();
             }
             Pane::Middle => match self.tab().view {
                 RepoView::Prs => {
@@ -1096,9 +1319,13 @@ impl App {
     async fn move_bottom(&mut self) -> Result<()> {
         match self.tab().pane {
             Pane::Repos => {
+                self.save_repo_selections();
                 let f = self.filtered_repo_indices();
                 self.tab_mut().repo_idx = f.last().map(|&i| i + 1).unwrap_or(0);
                 self.refresh_current_view().await?;
+                self.restore_repo_selections();
+                self.snap_pr_to_visible();
+                self.snap_issue_to_visible();
             }
             Pane::Middle => match self.tab().view {
                 RepoView::Prs => {
@@ -1292,6 +1519,8 @@ impl App {
         } else {
             "hiding closed"
         });
+        self.snap_pr_to_visible();
+        self.snap_issue_to_visible();
         self.request_view_data().await?;
         let inc = self.show_closed;
         let _ = self
@@ -1308,10 +1537,7 @@ impl App {
         self.flash(if new_pinned { "pinned" } else { "unpinned" });
         let repos = self.cache.list_repos().await?;
         for tab in self.tabs.iter_mut() {
-            tab.repos = repos.clone();
-            if let Some(pos) = tab.repos.iter().position(|r| r.id == repo.id) {
-                tab.repo_idx = pos + 1;
-            }
+            replace_repos_preserving_selection(tab, repos.clone());
         }
         Ok(())
     }
@@ -1383,6 +1609,21 @@ impl App {
             return Some(Target::Issue(is));
         }
         None
+    }
+
+    pub async fn execute_pending_action(&mut self) -> Result<()> {
+        let Some(action) = self.pending_action.take() else { return Ok(()) };
+        match action {
+            PendingAction::Merge { pr, method } => self.do_merge(&pr, method).await,
+            PendingAction::Close(t) => self.do_close(&t).await,
+            PendingAction::Reopen(t) => self.do_reopen(&t).await,
+            PendingAction::Approve(pr) => self.do_approve(&pr).await,
+            PendingAction::Comment { target, body } => self.do_comment(&target, &body).await,
+            PendingAction::RequestChanges { pr, body } => {
+                self.do_request_changes(&pr, &body).await
+            }
+            PendingAction::Rename { target, title } => self.do_rename(&target, &title).await,
+        }
     }
 
     async fn do_merge(&mut self, pr: &PullRequest, method: MergeMethodChoice) -> Result<()> {
@@ -1558,8 +1799,13 @@ impl App {
                 for tab in self.tabs.iter_mut() {
                     tab.prs.retain(|p| p.id != pr_id);
                     tab.all_prs.retain(|p| p.id != pr_id);
+                    let list_len = if tab.is_all_view() { tab.all_prs.len() } else { tab.prs.len() };
+                    if tab.pr_idx >= list_len {
+                        tab.pr_idx = list_len.saturating_sub(1);
+                    }
                 }
                 self.flash(&format!("closed PR #{}", pr.number));
+                self.snap_pr_to_visible();
             }
             Target::Issue(is) => {
                 self.gh.close_issue(&owner, &name, number).await?;
@@ -1567,8 +1813,12 @@ impl App {
                 let issue_id = is.id;
                 for tab in self.tabs.iter_mut() {
                     tab.issues.retain(|i| i.id != issue_id);
+                    if tab.issue_idx >= tab.issues.len() {
+                        tab.issue_idx = tab.issues.len().saturating_sub(1);
+                    }
                 }
                 self.flash(&format!("closed issue #{}", is.number));
+                self.snap_issue_to_visible();
             }
         }
         self.tab_mut().detail = None;
@@ -1621,8 +1871,12 @@ impl App {
             Pane::Repos => {
                 let f = self.filtered_repo_indices();
                 if let Some(&i) = f.first() {
+                    self.save_repo_selections();
                     self.tab_mut().repo_idx = i + 1;
                     self.refresh_current_view().await?;
+                    self.restore_repo_selections();
+                    self.snap_pr_to_visible();
+                    self.snap_issue_to_visible();
                     self.schedule_prefetch().await;
                 }
             }

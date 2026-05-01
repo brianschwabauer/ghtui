@@ -153,6 +153,13 @@ async fn main_loop(
             run_suspended(terminal, &cmd).await?;
         }
 
+        if app.pending_action.is_some() {
+            if let Err(e) = app.execute_pending_action().await {
+                app.last_error = Some(e.to_string());
+            }
+            continue;
+        }
+
         tokio::select! {
             ev = events.next() => {
                 match ev {
