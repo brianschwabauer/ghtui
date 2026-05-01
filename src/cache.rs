@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS repos (
     default_branch TEXT NOT NULL DEFAULT 'main',
     is_private INTEGER NOT NULL DEFAULT 0,
     starred INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
     section TEXT NOT NULL DEFAULT 'active',
     pushed_at TEXT,
     updated_at TEXT,
@@ -111,6 +112,7 @@ impl Cache {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        run_migrations(&conn)?;
         Ok(Cache { inner: Arc::new(Mutex::new(conn)) })
     }
 
@@ -118,16 +120,18 @@ impl Cache {
         let conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        run_migrations(&conn)?;
         Ok(Cache { inner: Arc::new(Mutex::new(conn)) })
     }
 
     pub async fn list_repos(&self) -> Result<Vec<Repo>> {
         let conn = self.inner.lock().await;
         let mut stmt = conn.prepare(
-            "SELECT id, owner, name, default_branch, is_private, starred, section,
+            "SELECT id, owner, name, default_branch, is_private, starred, pinned, section,
                     pushed_at, updated_at, last_activity_at, open_pr_count, open_issue_count, score
              FROM repos
              ORDER BY
+               pinned DESC,
                CASE section WHEN 'active' THEN 0 WHEN 'org' THEN 1 WHEN 'starred' THEN 2 ELSE 3 END,
                score DESC,
                lower(owner||'/'||name) ASC",
@@ -138,6 +142,15 @@ impl Cache {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    pub async fn set_pinned(&self, repo_id: i64, pinned: bool) -> Result<()> {
+        let conn = self.inner.lock().await;
+        conn.execute(
+            "UPDATE repos SET pinned = ?1 WHERE id = ?2",
+            params![pinned as i64, repo_id],
+        )?;
+        Ok(())
     }
 
     pub async fn upsert_repos(&self, repos: &[Repo]) -> Result<()> {
@@ -230,9 +243,38 @@ impl Cache {
         Ok(out)
     }
 
+    pub async fn delete_pr(&self, pr_id: i64) -> Result<()> {
+        let conn = self.inner.lock().await;
+        conn.execute("DELETE FROM pull_requests WHERE id = ?1", params![pr_id])?;
+        Ok(())
+    }
+
+    pub async fn delete_issue(&self, issue_id: i64) -> Result<()> {
+        let conn = self.inner.lock().await;
+        conn.execute("DELETE FROM issues WHERE id = ?1", params![issue_id])?;
+        Ok(())
+    }
+
     pub async fn upsert_prs(&self, repo_id: i64, prs: &[PullRequest]) -> Result<()> {
         let mut conn = self.inner.lock().await;
         let tx = conn.transaction()?;
+        let keep: std::collections::HashSet<i64> = prs.iter().map(|p| p.id).collect();
+        let mut to_delete: Vec<i64> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM pull_requests WHERE repo_id = ?1 AND state = 'open'",
+            )?;
+            let rows = stmt.query_map(params![repo_id], |r| r.get::<_, i64>(0))?;
+            for row in rows {
+                let id = row?;
+                if !keep.contains(&id) {
+                    to_delete.push(id);
+                }
+            }
+        }
+        for id in to_delete {
+            tx.execute("DELETE FROM pull_requests WHERE id = ?1", params![id])?;
+        }
         for p in prs {
             tx.execute(
                 "INSERT INTO pull_requests
@@ -310,6 +352,23 @@ impl Cache {
     pub async fn upsert_issues(&self, repo_id: i64, issues: &[Issue]) -> Result<()> {
         let mut conn = self.inner.lock().await;
         let tx = conn.transaction()?;
+        let keep: std::collections::HashSet<i64> = issues.iter().map(|i| i.id).collect();
+        let mut to_delete: Vec<i64> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM issues WHERE repo_id = ?1 AND state = 'open'",
+            )?;
+            let rows = stmt.query_map(params![repo_id], |r| r.get::<_, i64>(0))?;
+            for row in rows {
+                let id = row?;
+                if !keep.contains(&id) {
+                    to_delete.push(id);
+                }
+            }
+        }
+        for id in to_delete {
+            tx.execute("DELETE FROM issues WHERE id = ?1", params![id])?;
+        }
         for i in issues {
             tx.execute(
                 "INSERT INTO issues
@@ -393,6 +452,14 @@ impl Cache {
     }
 }
 
+fn run_migrations(conn: &Connection) -> Result<()> {
+    let _ = conn.execute(
+        "ALTER TABLE repos ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    Ok(())
+}
+
 fn section_str(s: Section) -> &'static str {
     match s {
         Section::Active => "active",
@@ -444,13 +511,14 @@ fn repo_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Repo> {
     let default_branch: String = r.get(3)?;
     let is_private: i64 = r.get(4)?;
     let starred: i64 = r.get(5)?;
-    let section: String = r.get(6)?;
-    let pushed_at: Option<String> = r.get(7)?;
-    let updated_at: Option<String> = r.get(8)?;
-    let last_activity_at: Option<String> = r.get(9)?;
-    let open_pr_count: i64 = r.get(10)?;
-    let open_issue_count: i64 = r.get(11)?;
-    let score: f64 = r.get(12)?;
+    let pinned: i64 = r.get(6)?;
+    let section: String = r.get(7)?;
+    let pushed_at: Option<String> = r.get(8)?;
+    let updated_at: Option<String> = r.get(9)?;
+    let last_activity_at: Option<String> = r.get(10)?;
+    let open_pr_count: i64 = r.get(11)?;
+    let open_issue_count: i64 = r.get(12)?;
+    let score: f64 = r.get(13)?;
     Ok(Repo {
         id,
         owner,
@@ -458,6 +526,7 @@ fn repo_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Repo> {
         default_branch,
         is_private: is_private != 0,
         starred: starred != 0,
+        pinned: pinned != 0,
         section: section_from_str(&section),
         pushed_at: parse_opt_dt(pushed_at),
         updated_at: parse_opt_dt(updated_at),

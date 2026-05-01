@@ -29,6 +29,7 @@ impl Github {
             viewer {
                 repositories(first: 100, after: $cursor,
                              affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
+                             ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
                              orderBy: {field: PUSHED_AT, direction: DESC}) {
                     pageInfo { hasNextPage endCursor }
                     nodes {
@@ -353,6 +354,19 @@ impl Github {
         Ok(())
     }
 
+    pub async fn create_issue(
+        &self,
+        owner: &str,
+        name: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<u64> {
+        let route = format!("/repos/{owner}/{name}/issues");
+        let payload = json!({ "title": title, "body": body });
+        let resp: Value = self.octo.post(route, Some(&payload)).await?;
+        Ok(resp.get("number").and_then(|v| v.as_i64()).unwrap_or(0) as u64)
+    }
+
     pub async fn close_pr(&self, owner: &str, name: &str, number: u64) -> Result<()> {
         let route = format!("/repos/{owner}/{name}/pulls/{number}");
         let body = json!({ "state": "closed" });
@@ -482,6 +496,7 @@ fn parse_repo_node(n: &Value, viewer: &str, starred: bool) -> Option<Repo> {
         default_branch,
         is_private,
         starred,
+        pinned: false,
         section,
         pushed_at,
         updated_at,

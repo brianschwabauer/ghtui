@@ -13,6 +13,7 @@ use crate::error::Result;
 use crate::github::{Github, MergeMethod, ReviewEvent};
 use crate::models::{Comment, Issue, PullRequest, Repo, SyncStatus};
 use crate::sync::{SyncEvent, SyncRequest};
+use crate::ui::new_issue::NewIssueState;
 use crate::ui::new_pr::NewPrState;
 
 const PAGE_JUMP: usize = 10;
@@ -50,6 +51,7 @@ pub enum Overlay {
     None,
     Help,
     NewPr,
+    NewIssue,
     Palette,
     Search,
     Confirm(ConfirmKind),
@@ -221,6 +223,7 @@ pub struct App {
     pub key_buffer_at: Option<Instant>,
 
     pub new_pr: Option<NewPrState>,
+    pub new_issue: Option<NewIssueState>,
     pub input_buffer: String,
 
     pub should_quit: bool,
@@ -273,6 +276,7 @@ impl App {
             key_buffer: String::new(),
             key_buffer_at: None,
             new_pr: None,
+            new_issue: None,
             input_buffer: String::new(),
             should_quit: false,
             pending_suspend: None,
@@ -568,6 +572,7 @@ impl App {
             (KeyCode::Char('o'), _) => self.open_in_browser(),
             (KeyCode::Char('y'), _) => self.yank_url(),
             (KeyCode::Char('s'), _) if self.tab().pane == Pane::Repos => self.toggle_star().await?,
+            (KeyCode::Char(','), _) if self.tab().pane == Pane::Repos => self.toggle_pin().await?,
             (KeyCode::Char('c'), _) if self.tab().pane == Pane::Repos => {
                 if self.key_buffer == "c" {
                     self.print_cd_path();
@@ -621,9 +626,11 @@ impl App {
                     self.start_rename(t);
                 }
             }
-            (KeyCode::Char('n'), _) if matches!(self.tab().view, RepoView::Prs) => {
-                self.start_new_pr().await?;
-            }
+            (KeyCode::Char('n'), _) => match self.tab().view {
+                RepoView::Prs => self.start_new_pr().await?,
+                RepoView::Issues => self.start_new_issue().await?,
+                RepoView::Readme => {}
+            },
             _ => {}
         }
         Ok(())
@@ -758,6 +765,7 @@ impl App {
                 _ => {}
             },
             Overlay::NewPr => crate::ui::new_pr::handle_key(self, k).await?,
+            Overlay::NewIssue => crate::ui::new_issue::handle_key(self, k).await?,
             Overlay::Confirm(kind) => self.handle_confirm_key(k, kind).await?,
             Overlay::Input(kind) => self.handle_input_key(k, kind).await?,
             Overlay::None => {}
@@ -1161,6 +1169,21 @@ impl App {
         }
     }
 
+    async fn toggle_pin(&mut self) -> Result<()> {
+        let Some(repo) = self.tab().current_repo().cloned() else { return Ok(()) };
+        let new_pinned = !repo.pinned;
+        self.cache.set_pinned(repo.id, new_pinned).await?;
+        self.flash(if new_pinned { "pinned" } else { "unpinned" });
+        let repos = self.cache.list_repos().await?;
+        for tab in self.tabs.iter_mut() {
+            tab.repos = repos.clone();
+            if let Some(pos) = tab.repos.iter().position(|r| r.id == repo.id) {
+                tab.repo_idx = pos + 1;
+            }
+        }
+        Ok(())
+    }
+
     async fn toggle_star(&mut self) -> Result<()> {
         if let Some(repo) = self.tab().current_repo().cloned() {
             if repo.starred {
@@ -1324,25 +1347,22 @@ impl App {
         match t {
             Target::Pr(pr) => {
                 self.gh.close_pr(&owner, &name, number).await?;
+                self.cache.delete_pr(pr.id).await?;
+                let pr_id = pr.id;
+                for tab in self.tabs.iter_mut() {
+                    tab.prs.retain(|p| p.id != pr_id);
+                    tab.all_prs.retain(|p| p.id != pr_id);
+                }
                 self.flash(&format!("closed PR #{}", pr.number));
-                let _ = self
-                    .sync_tx
-                    .send(SyncRequest::RefreshPrs { repo_id: pr.repo_id, owner, name })
-                    .await;
             }
             Target::Issue(is) => {
                 self.gh.close_issue(&owner, &name, number).await?;
-                self.flash(&format!("closed issue #{}", is.number));
-                if let Some(repo) = self.tab().current_repo() {
-                    let _ = self
-                        .sync_tx
-                        .send(SyncRequest::RefreshIssues {
-                            repo_id: repo.id,
-                            owner,
-                            name,
-                        })
-                        .await;
+                self.cache.delete_issue(is.id).await?;
+                let issue_id = is.id;
+                for tab in self.tabs.iter_mut() {
+                    tab.issues.retain(|i| i.id != issue_id);
                 }
+                self.flash(&format!("closed issue #{}", is.number));
             }
         }
         self.tab_mut().detail = None;
@@ -1376,6 +1396,13 @@ impl App {
         let Some(repo) = self.tab().current_repo().cloned() else { return Ok(()) };
         self.new_pr = Some(NewPrState::new(repo));
         self.overlay = Overlay::NewPr;
+        Ok(())
+    }
+
+    async fn start_new_issue(&mut self) -> Result<()> {
+        let Some(repo) = self.tab().current_repo().cloned() else { return Ok(()) };
+        self.new_issue = Some(NewIssueState::new(repo));
+        self.overlay = Overlay::NewIssue;
         Ok(())
     }
 

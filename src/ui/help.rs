@@ -27,6 +27,7 @@ pub const GROUPS: &[Group<'static>] = &[
         title: "Repos pane",
         items: &[
             ("enter / l", "enter repo"),
+            (",", "pin / unpin"),
             ("s", "star / unstar"),
             ("o", "open repo in browser"),
             ("c d", "print local repo path (cd)"),
@@ -38,7 +39,7 @@ pub const GROUPS: &[Group<'static>] = &[
             ("Tab", "cycle PRs → Issues → README"),
             ("p", "switch to PRs"),
             ("i", "switch to Issues"),
-            ("n", "new PR (PRs view)"),
+            ("n", "new PR / new Issue (depends on view)"),
             ("enter", "open detail"),
         ],
     },

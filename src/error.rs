@@ -8,7 +8,7 @@ pub enum Error {
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
-    #[error("github: {0}")]
+    #[error("{}", octocrab_message(.0))]
     Github(#[from] octocrab::Error),
 
     #[error("http: {0}")]
@@ -43,3 +43,13 @@ impl From<anyhow::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+pub fn octocrab_message(e: &octocrab::Error) -> String {
+    if let octocrab::Error::GitHub { source, .. } = e {
+        let msg = source.message.trim();
+        if !msg.is_empty() {
+            return format!("github: {}", msg);
+        }
+    }
+    format!("github: {}", e)
+}

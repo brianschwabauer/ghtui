@@ -30,14 +30,15 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         .filter_map(|&i| app.tab().repos.get(i))
         .collect();
 
-    let mut items: Vec<ListItem> = Vec::with_capacity(visible.len() + 4);
+    let mut items: Vec<ListItem> = Vec::with_capacity(visible.len() + 5);
     items.push(all_item(app));
 
-    let mut last_section: Option<Section> = None;
+    let mut last_group: Option<RepoGroup> = None;
     for repo in &visible {
-        if last_section != Some(repo.section) {
-            items.push(section_header(repo.section));
-            last_section = Some(repo.section);
+        let group = repo_group(repo);
+        if last_group != Some(group) {
+            items.push(group_header(group));
+            last_group = Some(group);
         }
         items.push(repo_item(repo, max_width));
     }
@@ -65,11 +66,26 @@ fn all_item(app: &App) -> ListItem<'static> {
     ListItem::new(Line::from(spans))
 }
 
-fn section_header(s: Section) -> ListItem<'static> {
-    let label = match s {
-        Section::Active => "ACTIVE",
-        Section::Org => "ORGS",
-        Section::Starred => "STARRED",
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepoGroup {
+    Pinned,
+    Section(Section),
+}
+
+fn repo_group(repo: &crate::models::Repo) -> RepoGroup {
+    if repo.pinned {
+        RepoGroup::Pinned
+    } else {
+        RepoGroup::Section(repo.section)
+    }
+}
+
+fn group_header(g: RepoGroup) -> ListItem<'static> {
+    let label = match g {
+        RepoGroup::Pinned => "PINNED",
+        RepoGroup::Section(Section::Active) => "ACTIVE",
+        RepoGroup::Section(Section::Org) => "ORGS",
+        RepoGroup::Section(Section::Starred) => "STARRED",
     };
     ListItem::new(Line::from(Span::styled(
         format!("▸ {}", label),
@@ -130,12 +146,13 @@ fn visible_index_filtered(app: &App, filtered: &[usize]) -> usize {
         return 0;
     };
     let mut idx = 1;
-    let mut last_section: Option<Section> = None;
+    let mut last_group: Option<RepoGroup> = None;
     for (n, &orig_idx) in filtered.iter().enumerate() {
         let repo = &app.tab().repos[orig_idx];
-        if last_section != Some(repo.section) {
+        let group = repo_group(repo);
+        if last_group != Some(group) {
             idx += 1;
-            last_section = Some(repo.section);
+            last_group = Some(group);
         }
         if n == pos {
             return idx;

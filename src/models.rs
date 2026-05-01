@@ -16,6 +16,7 @@ pub struct Repo {
     pub default_branch: String,
     pub is_private: bool,
     pub starred: bool,
+    pub pinned: bool,
     pub section: Section,
     pub pushed_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,

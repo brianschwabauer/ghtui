@@ -1,6 +1,7 @@
 pub mod help;
 pub mod markdown;
 pub mod middle;
+pub mod new_issue;
 pub mod new_pr;
 pub mod overlays;
 pub mod palette;
@@ -85,6 +86,7 @@ pub fn render(f: &mut Frame, app: &App) {
         Overlay::Palette => overlays::render_palette(f, app, area),
         Overlay::Search => overlays::render_search(f, app, body),
         Overlay::NewPr => new_pr::render(f, app, area),
+        Overlay::NewIssue => new_issue::render(f, app, area),
         Overlay::Confirm(kind) => overlays::render_confirm(f, app, area, kind),
         Overlay::Input(kind) => overlays::render_input(f, app, area, kind),
         Overlay::None => {}
