@@ -4,7 +4,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{App, ConfirmKind, InputKind};
+use crate::app::{App, ConfirmKind, InputKind, Pane, RepoView};
+use crate::filter::{FilterState, Pill};
 use crate::theme::MOCHA;
 use crate::ui::centered;
 use crate::ui::help::GROUPS;
@@ -126,7 +127,8 @@ pub fn render_palette(f: &mut Frame, app: &App, area: Rect) {
 }
 
 pub fn render_search(f: &mut Frame, app: &App, area: Rect) {
-    let h: u16 = 3;
+    let middle = app.tab().pane == Pane::Middle;
+    let h: u16 = if middle { 4 } else { 3 };
     let bar = Rect {
         x: area.x,
         y: area.y + area.height.saturating_sub(h),
@@ -142,20 +144,92 @@ pub fn render_search(f: &mut Frame, app: &App, area: Rect) {
         .style(Style::default().bg(MOCHA.mantle));
     let inner = block.inner(bar);
     f.render_widget(block, bar);
-    let prompt = Line::from(vec![
-        Span::styled("  / ", MOCHA.muted()),
-        Span::styled(
-            app.search_query.clone(),
+
+    if !middle {
+        let prompt = Line::from(vec![
+            Span::styled("  / ", MOCHA.muted()),
+            Span::styled(
+                app.search_query.clone(),
+                Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("█", Style::default().fg(MOCHA.peach)),
+            Span::raw("    "),
+            Span::styled("↓↑ navigate · Enter keep · Esc clear", MOCHA.dim()),
+        ]);
+        f.render_widget(Paragraph::new(prompt), inner);
+        return;
+    }
+
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(inner);
+
+    let filter = app.current_filter();
+    let mut spans: Vec<Span<'static>> = vec![Span::styled("  / ", MOCHA.muted())];
+    if let Some(f) = filter {
+        for pill in &f.pills {
+            spans.extend(pill_spans(pill));
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(
+            f.query.clone(),
             Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("█", Style::default().fg(MOCHA.peach)),
-        Span::raw("    "),
-        Span::styled(
-            "↓↑ navigate · Enter keep · Esc clear",
-            MOCHA.dim(),
-        ),
-    ]);
-    f.render_widget(Paragraph::new(prompt), inner);
+        ));
+    }
+    spans.push(Span::styled("█", Style::default().fg(MOCHA.peach)));
+    f.render_widget(Paragraph::new(Line::from(spans)), split[0]);
+
+    let view = app.tab().view;
+    f.render_widget(Paragraph::new(hint_line(view, filter)), split[1]);
+}
+
+fn pill_spans(pill: &Pill) -> Vec<Span<'static>> {
+    let bg = if pill.negated { MOCHA.surface0 } else { MOCHA.surface1 };
+    let qual_style = if pill.negated {
+        Style::default().fg(MOCHA.red).bg(bg).add_modifier(Modifier::CROSSED_OUT)
+    } else {
+        Style::default().fg(MOCHA.lavender).bg(bg)
+    };
+    let val_style = if pill.negated {
+        Style::default().fg(MOCHA.subtext0).bg(bg).add_modifier(Modifier::CROSSED_OUT)
+    } else {
+        Style::default().fg(MOCHA.text).bg(bg).add_modifier(Modifier::BOLD)
+    };
+    let prefix = if pill.negated { "-" } else { "" };
+    vec![
+        Span::styled(format!(" {}{}:", prefix, pill.qualifier), qual_style),
+        Span::styled(format!("{} ", pill.value), val_style),
+    ]
+}
+
+fn hint_line(view: RepoView, filter: Option<&FilterState>) -> Line<'static> {
+    let _ = filter;
+    let pr_hints: &[(&str, &str)] = &[
+        ("^a", "author:@me"),
+        ("^l", "label:"),
+        ("^r", "review-requested:@me"),
+        ("^m", "milestone:"),
+        ("^d", "draft:true"),
+        ("^u", "updated:>"),
+    ];
+    let issue_hints: &[(&str, &str)] = &[
+        ("^a", "author:@me"),
+        ("^l", "label:"),
+        ("^m", "milestone:"),
+        ("^u", "updated:>"),
+    ];
+    let hints: &[(&str, &str)] = if matches!(view, RepoView::Issues) { issue_hints } else { pr_hints };
+    let mut spans: Vec<Span<'static>> = vec![Span::raw("  ")];
+    for (i, (key, label)) in hints.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled("  ", MOCHA.dim()));
+        }
+        spans.push(Span::styled(key.to_string(), Style::default().fg(MOCHA.peach)));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(label.to_string(), MOCHA.dim()));
+    }
+    Line::from(spans)
 }
 
 pub fn render_confirm(f: &mut Frame, _app: &App, area: Rect, kind: &ConfirmKind) {

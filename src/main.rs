@@ -5,6 +5,7 @@ mod auth;
 mod cache;
 mod config;
 mod error;
+mod filter;
 mod github;
 mod models;
 mod sync;
@@ -93,7 +94,10 @@ async fn run() -> Result<()> {
     let (sync_tx, sync_rx) = Syncer::spawn(cache.clone(), gh.clone(), cfg.sync_interval_secs);
 
     let mut app = App::new(cache, gh, sync_tx, sync_rx, cfg, args.cd_file).await?;
-    let _ = app.sync_tx.send(crate::sync::SyncRequest::RefreshAllPrs { include_closed: false }).await;
+    {
+        let query = app.bootstrap_all_prs_query();
+        let _ = app.sync_tx.send(crate::sync::SyncRequest::RefreshAllPrs { query }).await;
+    }
 
     let mut terminal = enter_terminal()?;
     let result = main_loop(&mut app, &mut terminal).await;

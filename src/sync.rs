@@ -9,14 +9,21 @@ use crate::error::Result;
 use crate::github::Github;
 use crate::models::{Comment, SyncStatus};
 
+pub const PAGE_SIZE: i32 = 50;
+pub const ALL_PAGE_SIZE: i32 = 100;
+pub const ALL_MAX_PAGES: usize = 20;
+
 #[derive(Debug, Clone)]
 pub enum SyncRequest {
     RefreshRepos,
-    RefreshPrs { repo_id: i64, owner: String, name: String, include_closed: bool },
-    RefreshIssues { repo_id: i64, owner: String, name: String, include_closed: bool },
+    RefreshPrs { repo_id: i64, query: String },
+    RefreshIssues { repo_id: i64, query: String },
     RefreshReadme { repo_id: i64, owner: String, name: String },
     FetchPrComments { owner: String, name: String, number: i64 },
-    RefreshAllPrs { include_closed: bool },
+    RefreshAllPrs { query: String },
+    LoadMorePrs { repo_id: i64, query: String, cursor: String },
+    LoadMoreIssues { repo_id: i64, query: String, cursor: String },
+    LoadMoreAllPrs { query: String, cursor: String },
     Tick,
 }
 
@@ -24,11 +31,31 @@ pub enum SyncRequest {
 pub enum SyncEvent {
     Status(SyncStatus),
     ReposUpdated,
-    PrsUpdated(i64),
-    IssuesUpdated(i64),
+    PrsUpdated {
+        repo_id: i64,
+        prs: Vec<crate::models::PullRequest>,
+        end_cursor: Option<String>,
+        has_more: bool,
+        total: i64,
+        append: bool,
+    },
+    IssuesUpdated {
+        repo_id: i64,
+        issues: Vec<crate::models::Issue>,
+        end_cursor: Option<String>,
+        has_more: bool,
+        total: i64,
+        append: bool,
+    },
     ReadmeUpdated(i64),
     PrCommentsLoaded { number: i64, comments: Vec<Comment> },
-    AllPrsUpdated,
+    AllPrsUpdated {
+        prs: Vec<crate::models::PullRequest>,
+        end_cursor: Option<String>,
+        has_more: bool,
+        total: i64,
+        append: bool,
+    },
     Error(String),
 }
 
@@ -85,11 +112,11 @@ impl Syncer {
         let _ = self.events.send(SyncEvent::Status(SyncStatus::Syncing)).await;
         let res = match &req {
             SyncRequest::RefreshRepos | SyncRequest::Tick => self.refresh_repos().await,
-            SyncRequest::RefreshPrs { repo_id, owner, name, include_closed } => {
-                self.refresh_prs(*repo_id, owner, name, *include_closed).await
+            SyncRequest::RefreshPrs { repo_id, query } => {
+                self.fetch_prs(*repo_id, query, None).await
             }
-            SyncRequest::RefreshIssues { repo_id, owner, name, include_closed } => {
-                self.refresh_issues(*repo_id, owner, name, *include_closed).await
+            SyncRequest::RefreshIssues { repo_id, query } => {
+                self.fetch_issues(*repo_id, query, None).await
             }
             SyncRequest::RefreshReadme { repo_id, owner, name } => {
                 self.refresh_readme(*repo_id, owner, name).await
@@ -97,8 +124,15 @@ impl Syncer {
             SyncRequest::FetchPrComments { owner, name, number } => {
                 self.fetch_pr_comments(owner, name, *number).await
             }
-            SyncRequest::RefreshAllPrs { include_closed } => {
-                self.refresh_all_prs(*include_closed).await
+            SyncRequest::RefreshAllPrs { query } => self.fetch_all_prs(query, None).await,
+            SyncRequest::LoadMorePrs { repo_id, query, cursor } => {
+                self.fetch_prs(*repo_id, query, Some(cursor.clone())).await
+            }
+            SyncRequest::LoadMoreIssues { repo_id, query, cursor } => {
+                self.fetch_issues(*repo_id, query, Some(cursor.clone())).await
+            }
+            SyncRequest::LoadMoreAllPrs { query, cursor } => {
+                self.fetch_all_prs(query, Some(cursor.clone())).await
             }
         };
         in_flight.remove(&key);
@@ -127,34 +161,54 @@ impl Syncer {
         Ok(())
     }
 
-    async fn refresh_prs(
+    async fn fetch_prs(
         &self,
         repo_id: i64,
-        owner: &str,
-        name: &str,
-        include_closed: bool,
+        query: &str,
+        cursor: Option<String>,
     ) -> Result<()> {
-        let prs = self.gh.list_prs(owner, name, include_closed).await?;
-        self.cache.upsert_prs(repo_id, &prs, include_closed, true).await?;
+        let append = cursor.is_some();
+        let page = self.gh.search_prs(query, cursor.as_deref(), PAGE_SIZE).await?;
+        self.cache.upsert_prs(repo_id, &page.items, false, false).await?;
         self.cache.record_sync(&format!("prs:{}", repo_id), "ok").await?;
-        let _ = self.events.send(SyncEvent::PrsUpdated(repo_id)).await;
+        let _ = self
+            .events
+            .send(SyncEvent::PrsUpdated {
+                repo_id,
+                prs: page.items,
+                end_cursor: page.end_cursor,
+                has_more: page.has_next,
+                total: page.total_count,
+                append,
+            })
+            .await;
         Ok(())
     }
 
-    async fn refresh_issues(
+    async fn fetch_issues(
         &self,
         repo_id: i64,
-        owner: &str,
-        name: &str,
-        include_closed: bool,
+        query: &str,
+        cursor: Option<String>,
     ) -> Result<()> {
-        let mut issues = self.gh.list_issues(owner, name, include_closed).await?;
-        for i in issues.iter_mut() {
+        let append = cursor.is_some();
+        let mut page = self.gh.search_issues(query, cursor.as_deref(), PAGE_SIZE).await?;
+        for i in page.items.iter_mut() {
             i.repo_id = repo_id;
         }
-        self.cache.upsert_issues(repo_id, &issues, include_closed).await?;
+        self.cache.upsert_issues(repo_id, &page.items, false, false).await?;
         self.cache.record_sync(&format!("issues:{}", repo_id), "ok").await?;
-        let _ = self.events.send(SyncEvent::IssuesUpdated(repo_id)).await;
+        let _ = self
+            .events
+            .send(SyncEvent::IssuesUpdated {
+                repo_id,
+                issues: page.items,
+                end_cursor: page.end_cursor,
+                has_more: page.has_next,
+                total: page.total_count,
+                append,
+            })
+            .await;
         Ok(())
     }
 
@@ -174,20 +228,44 @@ impl Syncer {
         Ok(())
     }
 
-    async fn refresh_all_prs(&self, include_closed: bool) -> Result<()> {
-        let prs = self.gh.list_all_prs_for_viewer(include_closed).await?;
-        let mut by_repo: std::collections::HashMap<i64, Vec<crate::models::PullRequest>> =
-            std::collections::HashMap::new();
-        for p in prs {
-            by_repo.entry(p.repo_id).or_default().push(p);
-        }
-        for (repo_id, list) in by_repo {
-            if repo_id != 0 {
-                let _ = self.cache.upsert_prs(repo_id, &list, include_closed, false).await;
+    async fn fetch_all_prs(&self, query: &str, cursor: Option<String>) -> Result<()> {
+        let initial_user_request = cursor.is_none();
+        let mut current_cursor = cursor;
+        for iteration in 0..ALL_MAX_PAGES {
+            let page = self
+                .gh
+                .search_prs(query, current_cursor.as_deref(), ALL_PAGE_SIZE)
+                .await?;
+            let mut by_repo: std::collections::HashMap<i64, Vec<crate::models::PullRequest>> =
+                std::collections::HashMap::new();
+            for p in &page.items {
+                by_repo.entry(p.repo_id).or_default().push(p.clone());
+            }
+            for (repo_id, list) in by_repo {
+                if repo_id != 0 {
+                    let _ = self.cache.upsert_prs(repo_id, &list, false, false).await;
+                }
+            }
+            let append = !(initial_user_request && iteration == 0);
+            let _ = self
+                .events
+                .send(SyncEvent::AllPrsUpdated {
+                    prs: page.items,
+                    end_cursor: page.end_cursor.clone(),
+                    has_more: page.has_next,
+                    total: page.total_count,
+                    append,
+                })
+                .await;
+            if !page.has_next {
+                break;
+            }
+            current_cursor = page.end_cursor;
+            if current_cursor.is_none() {
+                break;
             }
         }
         self.cache.record_sync("all_prs", "ok").await?;
-        let _ = self.events.send(SyncEvent::AllPrsUpdated).await;
         Ok(())
     }
 }
@@ -195,10 +273,19 @@ impl Syncer {
 fn req_key(r: &SyncRequest) -> String {
     match r {
         SyncRequest::RefreshRepos | SyncRequest::Tick => "repos".into(),
-        SyncRequest::RefreshPrs { repo_id, .. } => format!("prs:{}", repo_id),
-        SyncRequest::RefreshIssues { repo_id, .. } => format!("issues:{}", repo_id),
+        SyncRequest::RefreshPrs { repo_id, query } => format!("prs:{}:{}", repo_id, query),
+        SyncRequest::RefreshIssues { repo_id, query } => format!("issues:{}:{}", repo_id, query),
         SyncRequest::RefreshReadme { repo_id, .. } => format!("readme:{}", repo_id),
         SyncRequest::FetchPrComments { number, .. } => format!("comments:{}", number),
-        SyncRequest::RefreshAllPrs { .. } => "all_prs".into(),
+        SyncRequest::RefreshAllPrs { query } => format!("all_prs:{}", query),
+        SyncRequest::LoadMorePrs { repo_id, cursor, query } => {
+            format!("prs:more:{}:{}:{}", repo_id, cursor, query)
+        }
+        SyncRequest::LoadMoreIssues { repo_id, cursor, query } => {
+            format!("issues:more:{}:{}:{}", repo_id, cursor, query)
+        }
+        SyncRequest::LoadMoreAllPrs { cursor, query } => {
+            format!("all_prs:more:{}:{}", cursor, query)
+        }
     }
 }

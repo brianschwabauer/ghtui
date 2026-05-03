@@ -267,15 +267,7 @@ async fn submit(app: &mut App) -> Result<()> {
         Ok(num) => {
             app.flash(&format!("opened #{}", num));
             app.overlay = Overlay::None;
-            let _ = app
-                .sync_tx
-                .send(crate::sync::SyncRequest::RefreshPrs {
-                    repo_id: s.repo.id,
-                    owner: s.repo.owner.clone(),
-                    name: s.repo.name.clone(),
-                    include_closed: app.show_closed,
-                })
-                .await;
+            app.request_view_data().await?;
         }
         Err(e) => {
             let mut s = s;

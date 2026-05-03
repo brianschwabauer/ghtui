@@ -8,6 +8,48 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::models::{CiState, Comment, Issue, PullRequest, Repo, ReviewState, Section};
 
+const SEARCH_PR_QUERY: &str = r#"
+query($q: String!, $cursor: String, $first: Int!) {
+    search(query: $q, type: ISSUE, first: $first, after: $cursor) {
+        issueCount
+        pageInfo { endCursor hasNextPage }
+        nodes {
+            ... on PullRequest {
+                databaseId number title isDraft state
+                author { login }
+                headRefName baseRefName
+                mergeable updatedAt
+                body
+                additions deletions changedFiles
+                comments { totalCount }
+                reviewDecision
+                repository { nameWithOwner databaseId }
+                commits(last: 1) {
+                    nodes { commit { statusCheckRollup { state } } }
+                }
+            }
+        }
+    }
+}"#;
+
+const SEARCH_ISSUE_QUERY: &str = r#"
+query($q: String!, $cursor: String, $first: Int!) {
+    search(query: $q, type: ISSUE, first: $first, after: $cursor) {
+        issueCount
+        pageInfo { endCursor hasNextPage }
+        nodes {
+            ... on Issue {
+                databaseId number title body state
+                author { login }
+                updatedAt
+                comments { totalCount }
+                labels(first: 10) { nodes { name } }
+                repository { nameWithOwner databaseId }
+            }
+        }
+    }
+}"#;
+
 #[derive(Clone)]
 pub struct Github {
     octo: Arc<Octocrab>,
@@ -133,33 +175,22 @@ impl Github {
         Ok(out)
     }
 
-    pub async fn list_prs(
+    pub async fn list_prs_page(
         &self,
         owner: &str,
         name: &str,
         include_closed: bool,
-    ) -> Result<Vec<PullRequest>> {
-        let mut out = self.list_prs_with_states(owner, name, "[OPEN]").await?;
-        if include_closed {
-            let mut closed = self
-                .list_prs_with_states(owner, name, "[CLOSED, MERGED]")
-                .await?;
-            out.append(&mut closed);
-        }
-        Ok(out)
-    }
-
-    async fn list_prs_with_states(
-        &self,
-        owner: &str,
-        name: &str,
-        states: &str,
-    ) -> Result<Vec<PullRequest>> {
+        after: Option<&str>,
+        page_size: i32,
+    ) -> Result<PrsPage> {
+        let states = if include_closed { "[OPEN, CLOSED, MERGED]" } else { "[OPEN]" };
         let query = format!(
             r#"
-        query($owner: String!, $name: String!) {{
+        query($owner: String!, $name: String!, $cursor: String, $first: Int!) {{
             repository(owner: $owner, name: $name) {{
-                pullRequests(first: 50, states: {states}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+                pullRequests(first: $first, after: $cursor, states: {states}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+                    pageInfo {{ endCursor hasNextPage }}
+                    totalCount
                     nodes {{
                         databaseId number title isDraft state
                         author {{ login }}
@@ -179,7 +210,7 @@ impl Github {
         );
         let body = json!({
             "query": query,
-            "variables": { "owner": owner, "name": name }
+            "variables": { "owner": owner, "name": name, "cursor": after, "first": page_size }
         });
         let resp: Value = self.octo.graphql(&body).await?;
         let nodes = resp
@@ -188,32 +219,41 @@ impl Github {
             .cloned()
             .unwrap_or_default();
         let full = format!("{}/{}", owner, name);
-        let mut out = Vec::new();
+        let mut items = Vec::new();
         for n in nodes {
             if let Some(pr) = parse_pr_node(&n, &full, 0) {
-                out.push(pr);
+                items.push(pr);
             }
         }
-        Ok(out)
+        let page = resp.pointer("/data/repository/pullRequests/pageInfo");
+        let end_cursor = page
+            .and_then(|p| p.get("endCursor"))
+            .and_then(|v| v.as_str().map(String::from));
+        let has_next = page
+            .and_then(|p| p.get("hasNextPage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let total_count = resp
+            .pointer("/data/repository/pullRequests/totalCount")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        Ok(PrsPage { items, end_cursor, has_next, total_count })
     }
 
-    pub async fn list_all_prs_for_viewer(&self, include_closed: bool) -> Result<Vec<PullRequest>> {
-        let mut out = self.list_viewer_prs_with_states("[OPEN]").await?;
-        if include_closed {
-            let mut closed = self
-                .list_viewer_prs_with_states("[CLOSED, MERGED]")
-                .await?;
-            out.append(&mut closed);
-        }
-        Ok(out)
-    }
-
-    async fn list_viewer_prs_with_states(&self, states: &str) -> Result<Vec<PullRequest>> {
+    pub async fn list_all_prs_page(
+        &self,
+        include_closed: bool,
+        after: Option<&str>,
+        page_size: i32,
+    ) -> Result<PrsPage> {
+        let states = if include_closed { "[OPEN, CLOSED, MERGED]" } else { "[OPEN]" };
         let query = format!(
             r#"
-        query {{
+        query($cursor: String, $first: Int!) {{
             viewer {{
-                pullRequests(first: 100, states: {states}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+                pullRequests(first: $first, after: $cursor, states: {states}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+                    pageInfo {{ endCursor hasNextPage }}
+                    totalCount
                     nodes {{
                         databaseId number title isDraft state
                         author {{ login }}
@@ -232,14 +272,17 @@ impl Github {
             }}
         }}"#
         );
-        let body = json!({ "query": query });
+        let body = json!({
+            "query": query,
+            "variables": { "cursor": after, "first": page_size }
+        });
         let resp: Value = self.octo.graphql(&body).await?;
         let nodes = resp
             .pointer("/data/viewer/pullRequests/nodes")
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let mut out = Vec::new();
+        let mut items = Vec::new();
         for n in nodes {
             let full = n
                 .pointer("/repository/nameWithOwner")
@@ -251,39 +294,128 @@ impl Github {
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
             if let Some(pr) = parse_pr_node(&n, &full, repo_id) {
-                out.push(pr);
+                items.push(pr);
             }
         }
-        Ok(out)
+        let page = resp.pointer("/data/viewer/pullRequests/pageInfo");
+        let end_cursor = page
+            .and_then(|p| p.get("endCursor"))
+            .and_then(|v| v.as_str().map(String::from));
+        let has_next = page
+            .and_then(|p| p.get("hasNextPage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let total_count = resp
+            .pointer("/data/viewer/pullRequests/totalCount")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        Ok(PrsPage { items, end_cursor, has_next, total_count })
     }
 
-    pub async fn list_issues(
+    pub async fn search_prs(
+        &self,
+        query: &str,
+        after: Option<&str>,
+        page_size: i32,
+    ) -> Result<PrsPage> {
+        let body = json!({
+            "query": SEARCH_PR_QUERY,
+            "variables": { "q": query, "cursor": after, "first": page_size }
+        });
+        let resp: Value = self.octo.graphql(&body).await?;
+        let nodes = resp
+            .pointer("/data/search/nodes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut items = Vec::new();
+        for n in nodes {
+            let full = n
+                .pointer("/repository/nameWithOwner")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let repo_id = n
+                .pointer("/repository/databaseId")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if let Some(pr) = parse_pr_node(&n, &full, repo_id) {
+                items.push(pr);
+            }
+        }
+        let page = resp.pointer("/data/search/pageInfo");
+        let end_cursor = page
+            .and_then(|p| p.get("endCursor"))
+            .and_then(|v| v.as_str().map(String::from));
+        let has_next = page
+            .and_then(|p| p.get("hasNextPage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let total_count = resp
+            .pointer("/data/search/issueCount")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        Ok(PrsPage { items, end_cursor, has_next, total_count })
+    }
+
+    pub async fn search_issues(
+        &self,
+        query: &str,
+        after: Option<&str>,
+        page_size: i32,
+    ) -> Result<IssuesPage> {
+        let body = json!({
+            "query": SEARCH_ISSUE_QUERY,
+            "variables": { "q": query, "cursor": after, "first": page_size }
+        });
+        let resp: Value = self.octo.graphql(&body).await?;
+        let nodes = resp
+            .pointer("/data/search/nodes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut items = Vec::new();
+        for n in nodes {
+            let full = n
+                .pointer("/repository/nameWithOwner")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(issue) = parse_issue_node(&n, &full) {
+                items.push(issue);
+            }
+        }
+        let page = resp.pointer("/data/search/pageInfo");
+        let end_cursor = page
+            .and_then(|p| p.get("endCursor"))
+            .and_then(|v| v.as_str().map(String::from));
+        let has_next = page
+            .and_then(|p| p.get("hasNextPage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let total_count = resp
+            .pointer("/data/search/issueCount")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        Ok(IssuesPage { items, end_cursor, has_next, total_count })
+    }
+
+    pub async fn list_issues_page(
         &self,
         owner: &str,
         name: &str,
         include_closed: bool,
-    ) -> Result<Vec<Issue>> {
-        let mut out = self.list_issues_with_states(owner, name, "[OPEN]").await?;
-        if include_closed {
-            let mut closed = self
-                .list_issues_with_states(owner, name, "[CLOSED]")
-                .await?;
-            out.append(&mut closed);
-        }
-        Ok(out)
-    }
-
-    async fn list_issues_with_states(
-        &self,
-        owner: &str,
-        name: &str,
-        states: &str,
-    ) -> Result<Vec<Issue>> {
+        after: Option<&str>,
+        page_size: i32,
+    ) -> Result<IssuesPage> {
+        let states = if include_closed { "[OPEN, CLOSED]" } else { "[OPEN]" };
         let query = format!(
             r#"
-        query($owner: String!, $name: String!) {{
+        query($owner: String!, $name: String!, $cursor: String, $first: Int!) {{
             repository(owner: $owner, name: $name) {{
-                issues(first: 50, states: {states}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+                issues(first: $first, after: $cursor, states: {states}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+                    pageInfo {{ endCursor hasNextPage }}
+                    totalCount
                     nodes {{
                         databaseId number title body state
                         author {{ login }}
@@ -297,7 +429,7 @@ impl Github {
         );
         let body = json!({
             "query": query,
-            "variables": { "owner": owner, "name": name }
+            "variables": { "owner": owner, "name": name, "cursor": after, "first": page_size }
         });
         let resp: Value = self.octo.graphql(&body).await?;
         let nodes = resp
@@ -306,13 +438,25 @@ impl Github {
             .cloned()
             .unwrap_or_default();
         let full = format!("{}/{}", owner, name);
-        let mut out = Vec::new();
+        let mut items = Vec::new();
         for n in nodes {
             if let Some(issue) = parse_issue_node(&n, &full) {
-                out.push(issue);
+                items.push(issue);
             }
         }
-        Ok(out)
+        let page = resp.pointer("/data/repository/issues/pageInfo");
+        let end_cursor = page
+            .and_then(|p| p.get("endCursor"))
+            .and_then(|v| v.as_str().map(String::from));
+        let has_next = page
+            .and_then(|p| p.get("hasNextPage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let total_count = resp
+            .pointer("/data/repository/issues/totalCount")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        Ok(IssuesPage { items, end_cursor, has_next, total_count })
     }
 
     pub async fn get_readme(&self, owner: &str, name: &str) -> Result<String> {
@@ -491,6 +635,22 @@ impl Github {
         }
         Ok(out)
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct PrsPage {
+    pub items: Vec<PullRequest>,
+    pub end_cursor: Option<String>,
+    pub has_next: bool,
+    pub total_count: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct IssuesPage {
+    pub items: Vec<Issue>,
+    pub end_cursor: Option<String>,
+    pub has_next: bool,
+    pub total_count: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

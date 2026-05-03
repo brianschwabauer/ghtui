@@ -1,11 +1,11 @@
 use chrono::{DateTime, Utc};
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{App, Pane, RepoView};
+use crate::app::{App, PageState, Pane, RepoView};
 use crate::models::{CiState, Issue, PullRequest, ReviewState};
 use crate::theme::MOCHA;
 use crate::ui::markdown;
@@ -74,6 +74,8 @@ fn render_pr_list(
     show_repo: bool,
     loaded: bool,
 ) {
+    let page = app.current_pr_page();
+    let (list_area, hint_area) = split_for_hint(area, page);
     let visible = app.filtered_pr_indices();
     if prs.is_empty() {
         let msg = if loaded {
@@ -81,15 +83,17 @@ fn render_pr_list(
         } else {
             "Loading pull requests…"
         };
-        f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), area);
+        f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), list_area);
+        render_load_more_hint(f, hint_area, page, prs.len());
         return;
     }
     if visible.is_empty() {
         let msg = if app.show_closed { "no matches" } else { "no open pull requests" };
         f.render_widget(
             Paragraph::new(Text::from(msg).style(MOCHA.dim())),
-            area,
+            list_area,
         );
+        render_load_more_hint(f, hint_area, page, prs.len());
         return;
     }
     let items: Vec<ListItem> = visible
@@ -103,7 +107,37 @@ fn render_pr_list(
     let list = List::new(items)
         .highlight_style(MOCHA.selected())
         .highlight_symbol(if app.tab().pane == Pane::Middle { "▎ " } else { "  " });
-    f.render_stateful_widget(list, area, &mut state);
+    f.render_stateful_widget(list, list_area, &mut state);
+    render_load_more_hint(f, hint_area, page, prs.len());
+}
+
+fn split_for_hint(area: Rect, page: Option<&PageState>) -> (Rect, Rect) {
+    if page.map(|p| p.has_more || p.loading).unwrap_or(false) && area.height >= 2 {
+        let [list, hint] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+        (list, hint)
+    } else {
+        (area, Rect { x: area.x, y: area.y + area.height, width: area.width, height: 0 })
+    }
+}
+
+fn render_load_more_hint(f: &mut Frame, area: Rect, page: Option<&PageState>, loaded: usize) {
+    if area.height == 0 {
+        return;
+    }
+    let Some(p) = page else { return };
+    if !p.has_more && !p.loading {
+        return;
+    }
+    let text = if p.loading {
+        "  loading more…".to_string()
+    } else if p.total > 0 {
+        format!("  showing {} of {} — L to load older", loaded, p.total)
+    } else {
+        "  L to load older".to_string()
+    };
+    let para = Paragraph::new(Line::from(Span::styled(text, MOCHA.dim())));
+    f.render_widget(para, area);
 }
 
 fn pr_item(p: &PullRequest, show_repo: bool) -> ListItem<'static> {
@@ -171,18 +205,22 @@ pub fn review_badge(s: ReviewState) -> Span<'static> {
 
 fn render_issue_list(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
     let issues = &app.tab().issues;
+    let page = app.current_issue_page();
+    let (list_area, hint_area) = split_for_hint(area, page);
     let visible = app.filtered_issue_indices();
     if issues.is_empty() {
         let msg = if loaded { "no open issues" } else { "Loading issues…" };
-        f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), area);
+        f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), list_area);
+        render_load_more_hint(f, hint_area, page, issues.len());
         return;
     }
     if visible.is_empty() {
         let msg = if app.show_closed { "no matches" } else { "no open issues" };
         f.render_widget(
             Paragraph::new(Text::from(msg).style(MOCHA.dim())),
-            area,
+            list_area,
         );
+        render_load_more_hint(f, hint_area, page, issues.len());
         return;
     }
     let items: Vec<ListItem> = visible
@@ -196,7 +234,8 @@ fn render_issue_list(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
     let list = List::new(items)
         .highlight_style(MOCHA.selected())
         .highlight_symbol(if app.tab().pane == Pane::Middle { "▎ " } else { "  " });
-    f.render_stateful_widget(list, area, &mut state);
+    f.render_stateful_widget(list, list_area, &mut state);
+    render_load_more_hint(f, hint_area, page, issues.len());
 }
 
 fn issue_item(i: &Issue) -> ListItem<'static> {

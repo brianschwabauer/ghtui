@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use crate::cache::Cache;
 use crate::config::Config;
 use crate::error::Result;
+use crate::filter::{parse_token, FilterState, Pill};
 use crate::github::{Github, MergeMethod, ReviewEvent};
 use crate::models::{Comment, Issue, PullRequest, Repo, SyncStatus};
 use crate::sync::{SyncEvent, SyncRequest};
@@ -145,6 +146,14 @@ pub enum PendingAction {
     Rename { target: Target, title: String },
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PageState {
+    pub end_cursor: Option<String>,
+    pub has_more: bool,
+    pub loading: bool,
+    pub total: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Tab {
     pub repos: Vec<Repo>,
@@ -169,6 +178,12 @@ pub struct Tab {
     pub readme_loaded: HashSet<i64>,
     pub pr_selection: HashMap<Option<i64>, i64>,
     pub issue_selection: HashMap<i64, i64>,
+    pub pr_pages: HashMap<Option<i64>, PageState>,
+    pub issue_pages: HashMap<i64, PageState>,
+    pub pr_filter: HashMap<Option<i64>, FilterState>,
+    pub issue_filter: HashMap<i64, FilterState>,
+    pub pr_filter_seeded: HashSet<Option<i64>>,
+    pub issue_filter_seeded: HashSet<i64>,
 }
 
 impl Tab {
@@ -196,6 +211,12 @@ impl Tab {
             readme_loaded: HashSet::new(),
             pr_selection: HashMap::new(),
             issue_selection: HashMap::new(),
+            pr_pages: HashMap::new(),
+            issue_pages: HashMap::new(),
+            pr_filter: HashMap::new(),
+            issue_filter: HashMap::new(),
+            pr_filter_seeded: HashSet::new(),
+            issue_filter_seeded: HashSet::new(),
         }
     }
 
@@ -223,6 +244,10 @@ impl Tab {
 fn replace_prs_preserving_selection(tab: &mut Tab, new_prs: Vec<PullRequest>) {
     let prev_id = tab.prs.get(tab.pr_idx).map(|p| p.id);
     tab.prs = new_prs;
+    if tab.prs.is_empty() {
+        tab.pr_idx = 0;
+        return;
+    }
     if let Some(id) = prev_id {
         if let Some(i) = tab.prs.iter().position(|p| p.id == id) {
             tab.pr_idx = i;
@@ -230,7 +255,7 @@ fn replace_prs_preserving_selection(tab: &mut Tab, new_prs: Vec<PullRequest>) {
         }
     }
     if tab.pr_idx >= tab.prs.len() {
-        tab.pr_idx = tab.prs.len().saturating_sub(1);
+        tab.pr_idx = tab.prs.len() - 1;
     }
 }
 
@@ -239,6 +264,10 @@ fn replace_all_prs_preserving_selection(tab: &mut Tab, new_prs: Vec<PullRequest>
     let prev_id = if in_all { tab.all_prs.get(tab.pr_idx).map(|p| p.id) } else { None };
     tab.all_prs = new_prs;
     if in_all {
+        if tab.all_prs.is_empty() {
+            tab.pr_idx = 0;
+            return;
+        }
         if let Some(id) = prev_id {
             if let Some(i) = tab.all_prs.iter().position(|p| p.id == id) {
                 tab.pr_idx = i;
@@ -246,7 +275,7 @@ fn replace_all_prs_preserving_selection(tab: &mut Tab, new_prs: Vec<PullRequest>
             }
         }
         if tab.pr_idx >= tab.all_prs.len() {
-            tab.pr_idx = tab.all_prs.len().saturating_sub(1);
+            tab.pr_idx = tab.all_prs.len() - 1;
         }
     }
 }
@@ -254,6 +283,10 @@ fn replace_all_prs_preserving_selection(tab: &mut Tab, new_prs: Vec<PullRequest>
 fn replace_issues_preserving_selection(tab: &mut Tab, new_issues: Vec<Issue>) {
     let prev_id = tab.issues.get(tab.issue_idx).map(|i| i.id);
     tab.issues = new_issues;
+    if tab.issues.is_empty() {
+        tab.issue_idx = 0;
+        return;
+    }
     if let Some(id) = prev_id {
         if let Some(i) = tab.issues.iter().position(|x| x.id == id) {
             tab.issue_idx = i;
@@ -261,8 +294,42 @@ fn replace_issues_preserving_selection(tab: &mut Tab, new_issues: Vec<Issue>) {
         }
     }
     if tab.issue_idx >= tab.issues.len() {
-        tab.issue_idx = tab.issues.len().saturating_sub(1);
+        tab.issue_idx = tab.issues.len() - 1;
     }
+}
+
+fn merge_prs_append(mut existing: Vec<PullRequest>, page: Vec<PullRequest>) -> Vec<PullRequest> {
+    let mut index: HashMap<i64, usize> = existing
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id, i))
+        .collect();
+    for p in page {
+        if let Some(&i) = index.get(&p.id) {
+            existing[i] = p;
+        } else {
+            index.insert(p.id, existing.len());
+            existing.push(p);
+        }
+    }
+    existing
+}
+
+fn merge_issues_append(mut existing: Vec<Issue>, page: Vec<Issue>) -> Vec<Issue> {
+    let mut index: HashMap<i64, usize> = existing
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id, i))
+        .collect();
+    for i in page {
+        if let Some(&idx) = index.get(&i.id) {
+            existing[idx] = i;
+        } else {
+            index.insert(i.id, existing.len());
+            existing.push(i);
+        }
+    }
+    existing
 }
 
 fn replace_repos_preserving_selection(tab: &mut Tab, new_repos: Vec<Repo>) {
@@ -400,27 +467,45 @@ impl App {
                 }
                 self.refresh_current_view().await?;
             }
-            SyncEvent::PrsUpdated(repo_id) => {
+            SyncEvent::PrsUpdated { repo_id, prs, end_cursor, has_more, total, append } => {
                 for tab in self.tabs.iter_mut() {
                     tab.prs_loaded.insert(repo_id);
+                    let st = tab.pr_pages.entry(Some(repo_id)).or_default();
+                    st.end_cursor = end_cursor.clone();
+                    st.has_more = has_more;
+                    st.loading = false;
+                    st.total = total;
                 }
-                let prs = self.cache.list_prs(repo_id).await?;
                 let matches = self.tab().current_repo().map(|r| r.id == repo_id).unwrap_or(false);
                 self.refresh_detail_from(&prs, None);
                 if matches {
-                    replace_prs_preserving_selection(self.tab_mut(), prs);
+                    let merged = if append {
+                        merge_prs_append(self.tab().prs.clone(), prs)
+                    } else {
+                        prs
+                    };
+                    replace_prs_preserving_selection(self.tab_mut(), merged);
                     self.snap_pr_to_visible();
                 }
             }
-            SyncEvent::IssuesUpdated(repo_id) => {
+            SyncEvent::IssuesUpdated { repo_id, issues, end_cursor, has_more, total, append } => {
                 for tab in self.tabs.iter_mut() {
                     tab.issues_loaded.insert(repo_id);
+                    let st = tab.issue_pages.entry(repo_id).or_default();
+                    st.end_cursor = end_cursor.clone();
+                    st.has_more = has_more;
+                    st.loading = false;
+                    st.total = total;
                 }
-                let issues = self.cache.list_issues(repo_id).await?;
                 let matches = self.tab().current_repo().map(|r| r.id == repo_id).unwrap_or(false);
                 self.refresh_detail_from(&[], Some(&issues));
                 if matches {
-                    replace_issues_preserving_selection(self.tab_mut(), issues);
+                    let merged = if append {
+                        merge_issues_append(self.tab().issues.clone(), issues)
+                    } else {
+                        issues
+                    };
+                    replace_issues_preserving_selection(self.tab_mut(), merged);
                     self.snap_issue_to_visible();
                 }
             }
@@ -455,13 +540,18 @@ impl App {
                     }
                 }
             }
-            SyncEvent::AllPrsUpdated => {
-                let prs = self.cache.list_all_open_prs().await?;
+            SyncEvent::AllPrsUpdated { prs, end_cursor, has_more, total, append: _ } => {
                 self.refresh_detail_from(&prs, None);
                 {
                     let tab = self.tab_mut();
-                    replace_all_prs_preserving_selection(tab, prs);
+                    let merged = merge_prs_append(tab.all_prs.clone(), prs);
+                    replace_all_prs_preserving_selection(tab, merged);
                     tab.all_prs_loaded = true;
+                    let st = tab.pr_pages.entry(None).or_default();
+                    st.end_cursor = end_cursor.clone();
+                    st.has_more = has_more;
+                    st.loading = false;
+                    st.total = total;
                 }
                 if self.tab().is_all_view() {
                     self.snap_pr_to_visible();
@@ -546,51 +636,293 @@ impl App {
         Ok(())
     }
 
-    pub async fn request_view_data(&mut self) -> Result<()> {
-        let tab = self.tab();
-        let inc = self.show_closed;
-        if tab.is_all_view() {
-            let _ = self.sync_tx.send(SyncRequest::RefreshAllPrs { include_closed: inc }).await;
+    async fn filter_type(&mut self, c: char) -> Result<()> {
+        if self.tab().pane != Pane::Middle {
+            self.search_query.push(c);
+            self.snap_to_first_match().await?;
             return Ok(());
         }
-        if let Some(repo) = tab.current_repo() {
-            let r = repo.clone();
-            match tab.view {
-                RepoView::Prs => {
-                    let _ = self
-                        .sync_tx
-                        .send(SyncRequest::RefreshPrs {
-                            repo_id: r.id,
-                            owner: r.owner.clone(),
-                            name: r.name.clone(),
-                            include_closed: inc,
-                        })
-                        .await;
-                }
-                RepoView::Issues => {
-                    let _ = self
-                        .sync_tx
-                        .send(SyncRequest::RefreshIssues {
-                            repo_id: r.id,
-                            owner: r.owner.clone(),
-                            name: r.name.clone(),
-                            include_closed: inc,
-                        })
-                        .await;
-                }
-                RepoView::Readme => {
-                    let _ = self
-                        .sync_tx
-                        .send(SyncRequest::RefreshReadme {
-                            repo_id: r.id,
-                            owner: r.owner.clone(),
-                            name: r.name.clone(),
-                        })
-                        .await;
+        let view = self.tab().view;
+        let mut committed = false;
+        if c == ' ' {
+            if let Some(f) = self.current_filter_mut() {
+                let balanced = f.query.chars().filter(|ch| *ch == '"').count() % 2 == 0;
+                if balanced {
+                    let last_space = f.query.rfind(' ').map(|i| i + 1).unwrap_or(0);
+                    let token = f.query[last_space..].to_string();
+                    if let Some(pill) = parse_token(&token, view) {
+                        let head: String = f.query[..last_space].trim_end().into();
+                        f.query = head;
+                        f.pills.push(pill);
+                        committed = true;
+                    }
                 }
             }
         }
+        if !committed {
+            if let Some(f) = self.current_filter_mut() {
+                f.query.push(c);
+            }
+        }
+        if committed {
+            self.invalidate_filter_state().await?;
+        } else {
+            self.snap_to_first_match().await?;
+        }
         Ok(())
+    }
+
+    async fn filter_backspace(&mut self) -> Result<()> {
+        if self.tab().pane != Pane::Middle {
+            self.search_query.pop();
+            self.snap_to_first_match().await?;
+            return Ok(());
+        }
+        let mut popped_pill = false;
+        if let Some(f) = self.current_filter_mut() {
+            if f.query.is_empty() {
+                if f.pop_pill().is_some() {
+                    popped_pill = true;
+                }
+            } else {
+                f.query.pop();
+            }
+        }
+        if popped_pill {
+            self.invalidate_filter_state().await?;
+        } else {
+            self.snap_to_first_match().await?;
+        }
+        Ok(())
+    }
+
+    async fn filter_shortcut(&mut self, c: char) -> Result<()> {
+        if self.tab().pane != Pane::Middle {
+            return Ok(());
+        }
+        let view = self.tab().view;
+        let pill = match c {
+            'a' => Some(Pill::new("author", "@me")),
+            'r' if matches!(view, RepoView::Prs) => Some(Pill::new("review-requested", "@me")),
+            'm' => Some(Pill::new("milestone", "")),
+            'd' if matches!(view, RepoView::Prs) => Some(Pill::new("draft", "true")),
+            'u' => {
+                let date = (Utc::now() - chrono::Duration::days(30)).format("%Y-%m-%d").to_string();
+                Some(Pill::new("updated", format!(">={}", date)))
+            }
+            'l' => Some(Pill::new("label", "")),
+            _ => None,
+        };
+        let Some(pill) = pill else { return Ok(()) };
+        let needs_value = pill.value.is_empty();
+        if let Some(f) = self.current_filter_mut() {
+            if needs_value {
+                if !f.query.is_empty() && !f.query.ends_with(' ') {
+                    f.query.push(' ');
+                }
+                f.query.push_str(&pill.qualifier);
+                f.query.push(':');
+            } else {
+                f.pills.push(pill);
+            }
+        }
+        if !needs_value {
+            self.invalidate_filter_state().await?;
+        }
+        Ok(())
+    }
+
+    async fn invalidate_filter_state(&mut self) -> Result<()> {
+        let key_pr = self.current_pr_selection_key();
+        self.tab_mut().pr_pages.remove(&key_pr);
+        if self.tab().is_all_view() {
+            self.tab_mut().all_prs.clear();
+        } else {
+            self.tab_mut().prs.clear();
+            self.tab_mut().issues.clear();
+            if let Some(repo_id) = self.tab().current_repo().map(|r| r.id) {
+                self.tab_mut().issue_pages.remove(&repo_id);
+            }
+        }
+        self.request_view_data().await?;
+        Ok(())
+    }
+
+    pub fn current_pr_page(&self) -> Option<&PageState> {
+        self.tab().pr_pages.get(&self.current_pr_selection_key())
+    }
+
+    pub fn current_issue_page(&self) -> Option<&PageState> {
+        let repo_id = self.tab().current_repo().map(|r| r.id)?;
+        self.tab().issue_pages.get(&repo_id)
+    }
+
+    pub async fn request_load_more(&mut self) -> Result<()> {
+        if self.tab().is_all_view() {
+            let st = self.tab().pr_pages.get(&None).cloned().unwrap_or_default();
+            if !st.has_more || st.loading {
+                return Ok(());
+            }
+            let Some(cursor) = st.end_cursor.clone() else { return Ok(()) };
+            let query = self.build_search_query(RepoView::Prs, None);
+            self.tab_mut().pr_pages.entry(None).or_default().loading = true;
+            self.flash("loading more PRs…");
+            let _ = self
+                .sync_tx
+                .send(SyncRequest::LoadMoreAllPrs { query, cursor })
+                .await;
+            return Ok(());
+        }
+        let Some(repo) = self.tab().current_repo().cloned() else { return Ok(()) };
+        match self.tab().view {
+            RepoView::Prs => {
+                let st = self.tab().pr_pages.get(&Some(repo.id)).cloned().unwrap_or_default();
+                if !st.has_more || st.loading {
+                    return Ok(());
+                }
+                let Some(cursor) = st.end_cursor.clone() else { return Ok(()) };
+                let query = self.build_search_query(RepoView::Prs, Some(&repo));
+                self.tab_mut().pr_pages.entry(Some(repo.id)).or_default().loading = true;
+                self.flash(&format!("loading more PRs from {}…", repo.full_name()));
+                let _ = self
+                    .sync_tx
+                    .send(SyncRequest::LoadMorePrs { repo_id: repo.id, query, cursor })
+                    .await;
+            }
+            RepoView::Issues => {
+                let st = self.tab().issue_pages.get(&repo.id).cloned().unwrap_or_default();
+                if !st.has_more || st.loading {
+                    return Ok(());
+                }
+                let Some(cursor) = st.end_cursor.clone() else { return Ok(()) };
+                let query = self.build_search_query(RepoView::Issues, Some(&repo));
+                self.tab_mut().issue_pages.entry(repo.id).or_default().loading = true;
+                self.flash(&format!("loading more issues from {}…", repo.full_name()));
+                let _ = self
+                    .sync_tx
+                    .send(SyncRequest::LoadMoreIssues { repo_id: repo.id, query, cursor })
+                    .await;
+            }
+            RepoView::Readme => {}
+        }
+        Ok(())
+    }
+
+    pub async fn request_view_data(&mut self) -> Result<()> {
+        if self.tab().is_all_view() {
+            self.ensure_filter_seeded(RepoView::Prs);
+            let query = self.build_search_query(RepoView::Prs, None);
+            let _ = self.sync_tx.send(SyncRequest::RefreshAllPrs { query }).await;
+            return Ok(());
+        }
+        let view = self.tab().view;
+        let Some(repo) = self.tab().current_repo().cloned() else { return Ok(()) };
+        match view {
+            RepoView::Prs => {
+                self.ensure_filter_seeded(RepoView::Prs);
+                let query = self.build_search_query(RepoView::Prs, Some(&repo));
+                let _ = self
+                    .sync_tx
+                    .send(SyncRequest::RefreshPrs { repo_id: repo.id, query })
+                    .await;
+            }
+            RepoView::Issues => {
+                self.ensure_filter_seeded(RepoView::Issues);
+                let query = self.build_search_query(RepoView::Issues, Some(&repo));
+                let _ = self
+                    .sync_tx
+                    .send(SyncRequest::RefreshIssues { repo_id: repo.id, query })
+                    .await;
+            }
+            RepoView::Readme => {
+                let _ = self
+                    .sync_tx
+                    .send(SyncRequest::RefreshReadme {
+                        repo_id: repo.id,
+                        owner: repo.owner.clone(),
+                        name: repo.name.clone(),
+                    })
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    fn build_search_query(&self, view: RepoView, repo: Option<&Repo>) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(r) = repo {
+            parts.push(format!("repo:{}", r.full_name()));
+        } else {
+            parts.push("author:@me".into());
+        }
+        match view {
+            RepoView::Issues => parts.push("is:issue".into()),
+            _ => parts.push("is:pr".into()),
+        }
+        let filter = match view {
+            RepoView::Issues => repo.and_then(|r| self.tab().issue_filter.get(&r.id)),
+            _ => self.tab().pr_filter.get(&self.current_pr_selection_key()),
+        };
+        let pill_part = filter.map(|f| f.search_query()).unwrap_or_default();
+        let has_state_pill = filter
+            .map(|f| f.pills.iter().any(|p| p.qualifier == "is" && (p.value == "open" || p.value == "closed" || p.value == "merged")))
+            .unwrap_or(false);
+        let has_sort_pill = filter
+            .map(|f| f.pills.iter().any(|p| p.qualifier == "sort"))
+            .unwrap_or(false);
+        if !pill_part.is_empty() {
+            parts.push(pill_part);
+        }
+        if !self.show_closed && !has_state_pill {
+            parts.push("is:open".into());
+        }
+        if !has_sort_pill {
+            parts.push("sort:updated-desc".into());
+        }
+        parts.join(" ")
+    }
+
+    pub fn bootstrap_all_prs_query(&mut self) -> String {
+        self.ensure_filter_seeded(RepoView::Prs);
+        self.build_search_query(RepoView::Prs, None)
+    }
+
+    fn ensure_filter_seeded(&mut self, view: RepoView) {
+        const SEED_THRESHOLD: i64 = 200;
+        let date = (Utc::now() - chrono::Duration::days(30)).format("%Y-%m-%d").to_string();
+        let seeded_pill = Pill::new("updated", format!(">={}", date));
+        match view {
+            RepoView::Prs => {
+                let key = self.current_pr_selection_key();
+                if !self.tab_mut().pr_filter_seeded.insert(key) {
+                    return;
+                }
+                let should_seed = self
+                    .tab()
+                    .current_repo()
+                    .map(|r| r.open_pr_count > SEED_THRESHOLD)
+                    .unwrap_or(false);
+                if should_seed {
+                    let entry = self.tab_mut().pr_filter.entry(key).or_default();
+                    if !entry.pills.iter().any(|p| p.qualifier == "updated") {
+                        entry.pills.push(seeded_pill);
+                    }
+                }
+            }
+            RepoView::Issues => {
+                let Some(repo) = self.tab().current_repo().cloned() else { return };
+                if !self.tab_mut().issue_filter_seeded.insert(repo.id) {
+                    return;
+                }
+                if repo.open_issue_count > SEED_THRESHOLD {
+                    let entry = self.tab_mut().issue_filter.entry(repo.id).or_default();
+                    if !entry.pills.iter().any(|p| p.qualifier == "updated") {
+                        entry.pills.push(seeded_pill);
+                    }
+                }
+            }
+            RepoView::Readme => {}
+        }
     }
 
     pub async fn handle_key(&mut self, k: KeyEvent) -> Result<()> {
@@ -643,9 +975,20 @@ impl App {
                 }
             }
             (KeyCode::Char('R'), _) => {
+                {
+                    let tab = self.tab_mut();
+                    tab.all_prs.clear();
+                    tab.prs.clear();
+                    tab.issues.clear();
+                    tab.pr_pages.clear();
+                    tab.issue_pages.clear();
+                }
                 let _ = self.sync_tx.send(SyncRequest::RefreshRepos).await;
                 self.request_view_data().await?;
                 self.flash("refreshing");
+            }
+            (KeyCode::Char('L'), _) if self.tab().pane == Pane::Middle => {
+                self.request_load_more().await?;
             }
             (KeyCode::Tab, _) => {
                 self.cycle_view();
@@ -879,14 +1222,11 @@ impl App {
                     self.overlay = Overlay::None;
                     self.move_right_or_open().await?;
                 }
-                (KeyCode::Backspace, _) => {
-                    self.search_query.pop();
-                    self.snap_to_first_match().await?;
+                (KeyCode::Backspace, _) => self.filter_backspace().await?,
+                (KeyCode::Char(c), KeyModifiers::CONTROL) => {
+                    self.filter_shortcut(c).await?;
                 }
-                (KeyCode::Char(c), _) => {
-                    self.search_query.push(c);
-                    self.snap_to_first_match().await?;
-                }
+                (KeyCode::Char(c), _) => self.filter_type(c).await?,
                 _ => {}
             },
             Overlay::Palette => match (k.code, k.modifiers) {
@@ -1077,7 +1417,8 @@ impl App {
             .filter(|(_, p)| self.show_closed || p.state.eq_ignore_ascii_case("open"))
             .map(|(i, _)| i)
             .collect();
-        if self.search_query.is_empty() || self.tab().pane != Pane::Middle {
+        let q = self.current_pr_filter_query();
+        if q.is_empty() {
             return pre;
         }
         let m = SkimMatcherV2::default().smart_case();
@@ -1086,7 +1427,7 @@ impl App {
             .filter_map(|i| {
                 let p = &list[i];
                 let key = format!("{} {} {} #{}", p.repo_full_name, p.title, p.author, p.number);
-                m.fuzzy_match(&key, &self.search_query).map(|score| (i, score))
+                m.fuzzy_match(&key, &q).map(|score| (i, score))
             })
             .collect();
         scored.sort_by(|a, b| b.1.cmp(&a.1));
@@ -1101,7 +1442,8 @@ impl App {
             .filter(|(_, it)| self.show_closed || it.state.eq_ignore_ascii_case("open"))
             .map(|(i, _)| i)
             .collect();
-        if self.search_query.is_empty() || self.tab().pane != Pane::Middle {
+        let q = self.current_issue_filter_query();
+        if q.is_empty() {
             return pre;
         }
         let m = SkimMatcherV2::default().smart_case();
@@ -1110,11 +1452,73 @@ impl App {
             .filter_map(|i| {
                 let it = &list[i];
                 let key = format!("{} {} #{}", it.title, it.author, it.number);
-                m.fuzzy_match(&key, &self.search_query).map(|score| (i, score))
+                m.fuzzy_match(&key, &q).map(|score| (i, score))
             })
             .collect();
         scored.sort_by(|a, b| b.1.cmp(&a.1));
         scored.into_iter().map(|(i, _)| i).collect()
+    }
+
+    fn current_pr_filter_query(&self) -> String {
+        if self.tab().pane != Pane::Middle {
+            return String::new();
+        }
+        self.tab()
+            .pr_filter
+            .get(&self.current_pr_selection_key())
+            .map(|f| f.query.clone())
+            .unwrap_or_default()
+    }
+
+    fn current_issue_filter_query(&self) -> String {
+        if self.tab().pane != Pane::Middle {
+            return String::new();
+        }
+        let Some(repo_id) = self.tab().current_repo().map(|r| r.id) else {
+            return String::new();
+        };
+        self.tab()
+            .issue_filter
+            .get(&repo_id)
+            .map(|f| f.query.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn current_pr_filter(&self) -> Option<&FilterState> {
+        self.tab().pr_filter.get(&self.current_pr_selection_key())
+    }
+
+    pub fn current_issue_filter(&self) -> Option<&FilterState> {
+        let repo_id = self.tab().current_repo().map(|r| r.id)?;
+        self.tab().issue_filter.get(&repo_id)
+    }
+
+    pub fn current_filter(&self) -> Option<&FilterState> {
+        if self.tab().pane != Pane::Middle {
+            return None;
+        }
+        match self.tab().view {
+            RepoView::Prs => self.current_pr_filter(),
+            RepoView::Issues => self.current_issue_filter(),
+            RepoView::Readme => None,
+        }
+    }
+
+    pub fn current_filter_mut(&mut self) -> Option<&mut FilterState> {
+        if self.tab().pane != Pane::Middle {
+            return None;
+        }
+        match self.tab().view {
+            RepoView::Prs => {
+                let key = self.current_pr_selection_key();
+                Some(self.tab_mut().pr_filter.entry(key).or_default())
+            }
+            RepoView::Issues => {
+                let repo_id = self.tab().current_repo().map(|r| r.id)?;
+                Some(self.tab_mut().issue_filter.entry(repo_id).or_default())
+            }
+            RepoView::Readme => None,
+        }
     }
 
     fn current_pr_selection_key(&self) -> Option<i64> {
@@ -1435,9 +1839,10 @@ impl App {
     }
 
     async fn schedule_prefetch(&mut self) {
-        let inc = self.show_closed;
         if self.tab().is_all_view() {
-            let _ = self.sync_tx.send(SyncRequest::RefreshAllPrs { include_closed: inc }).await;
+            self.ensure_filter_seeded(RepoView::Prs);
+            let query = self.build_search_query(RepoView::Prs, None);
+            let _ = self.sync_tx.send(SyncRequest::RefreshAllPrs { query }).await;
             return;
         }
         let view = self.tab().view;
@@ -1445,18 +1850,16 @@ impl App {
             return;
         };
         let req = match view {
-            RepoView::Prs => SyncRequest::RefreshPrs {
-                repo_id: repo.id,
-                owner: repo.owner.clone(),
-                name: repo.name.clone(),
-                include_closed: inc,
-            },
-            RepoView::Issues => SyncRequest::RefreshIssues {
-                repo_id: repo.id,
-                owner: repo.owner.clone(),
-                name: repo.name.clone(),
-                include_closed: inc,
-            },
+            RepoView::Prs => {
+                self.ensure_filter_seeded(RepoView::Prs);
+                let query = self.build_search_query(RepoView::Prs, Some(&repo));
+                SyncRequest::RefreshPrs { repo_id: repo.id, query }
+            }
+            RepoView::Issues => {
+                self.ensure_filter_seeded(RepoView::Issues);
+                let query = self.build_search_query(RepoView::Issues, Some(&repo));
+                SyncRequest::RefreshIssues { repo_id: repo.id, query }
+            }
             RepoView::Readme => SyncRequest::RefreshReadme {
                 repo_id: repo.id,
                 owner: repo.owner.clone(),
@@ -1537,14 +1940,15 @@ impl App {
         } else {
             "hiding closed"
         });
-        self.snap_pr_to_visible();
-        self.snap_issue_to_visible();
+        {
+            let tab = self.tab_mut();
+            tab.pr_pages.clear();
+            tab.issue_pages.clear();
+            tab.all_prs.clear();
+            tab.prs.clear();
+            tab.issues.clear();
+        }
         self.request_view_data().await?;
-        let inc = self.show_closed;
-        let _ = self
-            .sync_tx
-            .send(SyncRequest::RefreshAllPrs { include_closed: inc })
-            .await;
         Ok(())
     }
 
@@ -1649,11 +2053,7 @@ impl App {
         self.gh.merge_pr(&owner, &name, number, method.to_method()).await?;
         self.flash(&format!("merged #{} ({})", pr.number, method.label()));
         self.tab_mut().detail = None;
-        let inc = self.show_closed;
-        let _ = self
-            .sync_tx
-            .send(SyncRequest::RefreshPrs { repo_id: pr.repo_id, owner, name, include_closed: inc })
-            .await;
+        self.request_view_data().await?;
         Ok(())
     }
 
@@ -1711,34 +2111,12 @@ impl App {
             .update_title(t.kind_path(), &owner, &name, number, title)
             .await?;
         self.flash(&format!("renamed #{}", t.number()));
-        let inc = self.show_closed;
-        match t {
-            Target::Pr(pr) => {
-                let _ = self
-                    .sync_tx
-                    .send(SyncRequest::RefreshPrs { repo_id: pr.repo_id, owner, name, include_closed: inc })
-                    .await;
-            }
-            Target::Issue(_) => {
-                if let Some(repo) = self.tab().current_repo() {
-                    let _ = self
-                        .sync_tx
-                        .send(SyncRequest::RefreshIssues {
-                            repo_id: repo.id,
-                            owner,
-                            name,
-                            include_closed: inc,
-                        })
-                        .await;
-                }
-            }
-        }
+        self.request_view_data().await?;
         Ok(())
     }
 
     async fn do_reopen(&mut self, t: &Target) -> Result<()> {
         let (owner, name, number) = parse_repo(t.full_name(), t.number() as u64);
-        let inc = self.show_closed;
         match t {
             Target::Pr(pr) => {
                 self.gh.reopen_pr(&owner, &name, number).await?;
@@ -1763,15 +2141,7 @@ impl App {
                     }
                 }
                 self.flash(&format!("reopened PR #{}", pr.number));
-                let _ = self
-                    .sync_tx
-                    .send(SyncRequest::RefreshPrs {
-                        repo_id: pr.repo_id,
-                        owner,
-                        name,
-                        include_closed: inc,
-                    })
-                    .await;
+                self.request_view_data().await?;
             }
             Target::Issue(is) => {
                 self.gh.reopen_issue(&owner, &name, number).await?;
@@ -1791,17 +2161,7 @@ impl App {
                     }
                 }
                 self.flash(&format!("reopened issue #{}", is.number));
-                if let Some(repo) = self.tab().current_repo() {
-                    let _ = self
-                        .sync_tx
-                        .send(SyncRequest::RefreshIssues {
-                            repo_id: repo.id,
-                            owner,
-                            name,
-                            include_closed: inc,
-                        })
-                        .await;
-                }
+                self.request_view_data().await?;
             }
         }
         Ok(())
