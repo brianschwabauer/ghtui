@@ -6,7 +6,7 @@ commands, instant rendering — inspired by [yazi](https://github.com/sxyazi/yaz
 ```
 ┌─ Repos ──────────┬─ Pull Requests ──────────┬─ Preview ──────────────┐
 │   ✦ All       7  │  #142 Fix login redirect │ Title: Fix login...    │
-│   ⚡ Feed     12 │       brian · 2h · ✓     │ +24 −8 in 3 files      │
+│   ⚡ Feed     12  │       brian · 2h · ✓     │ +24 −8 in 3 files      │
 │                  │  #141 Bump deps          │                        │
 │ ▸ ACTIVE         │       dependabot · 1d ✓  │ ## Description         │
 │   ● myapp     3  │  #139 New auth flow [D]  │ Adds redirect handler  │
