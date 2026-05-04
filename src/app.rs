@@ -463,6 +463,7 @@ pub struct App {
     pub pending_action: Option<PendingAction>,
     pub cd_file: Option<std::path::PathBuf>,
     pub show_closed: bool,
+    pub show_hidden: bool,
     pub diff_view: Option<DiffView>,
     pub needs_full_redraw: bool,
     pub feed_seen_at: Option<DateTime<Utc>>,
@@ -586,6 +587,7 @@ impl App {
             pending_action: None,
             cd_file,
             show_closed: false,
+            show_hidden: false,
             diff_view: None,
             needs_full_redraw: false,
             feed_seen_at,
@@ -1388,6 +1390,8 @@ impl App {
             (KeyCode::Char('y'), _) => self.yank_url(),
             (KeyCode::Char('s'), _) if self.tab().pane == Pane::Repos => self.toggle_star().await?,
             (KeyCode::Char(','), _) if self.tab().pane == Pane::Repos => self.toggle_pin().await?,
+            (KeyCode::Char('H'), _) if self.tab().pane == Pane::Repos => self.toggle_hidden_repo().await?,
+            (KeyCode::Char('.'), _) if self.tab().pane == Pane::Repos => self.toggle_show_hidden(),
             (KeyCode::Char('.'), _) => self.toggle_show_closed().await?,
             (KeyCode::Char('c'), _) if self.tab().pane == Pane::Repos => {
                 if self.key_buffer == "c" {
@@ -1755,13 +1759,22 @@ impl App {
     }
 
     pub fn filtered_repo_indices(&self) -> Vec<usize> {
-        let all: Vec<usize> = (0..self.tab().repos.len()).collect();
+        let base: Vec<usize> = self
+            .tab()
+            .repos
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| self.show_hidden || !r.hidden)
+            .map(|(i, _)| i)
+            .collect();
         if self.search_query.is_empty() || self.tab().pane != Pane::Repos {
-            return all;
+            return base;
         }
-        fuzzy_filter(self.tab().repos.iter().enumerate(), &self.search_query, |(_, r)| {
-            format!("{}/{}", r.owner, r.name)
-        })
+        fuzzy_filter(
+            base.iter().map(|&i| (i, &self.tab().repos[i])),
+            &self.search_query,
+            |(_, r)| format!("{}/{}", r.owner, r.name),
+        )
         .into_iter()
         .map(|(i, _)| i)
         .collect()
@@ -1955,6 +1968,26 @@ impl App {
             return None;
         }
         self.tab().current_issue()
+    }
+
+    pub fn snap_repo_to_visible(&mut self) {
+        if self.tab().is_feed_view() || self.tab().repo_idx == 0 {
+            return;
+        }
+        let visible = self.filtered_repo_indices();
+        let cur = self.tab().repo_idx - 1;
+        if visible.contains(&cur) {
+            return;
+        }
+        let new = visible
+            .iter()
+            .copied()
+            .min_by_key(|&i| (i as isize - cur as isize).abs());
+        let tab = self.tab_mut();
+        match new {
+            Some(i) => tab.repo_idx = i + 1,
+            None => tab.repo_idx = 0,
+        }
     }
 
     pub fn snap_pr_to_visible(&mut self) {
@@ -2464,6 +2497,38 @@ impl App {
             replace_repos_preserving_selection(tab, repos.clone());
         }
         Ok(())
+    }
+
+    async fn toggle_hidden_repo(&mut self) -> Result<()> {
+        let Some(repo) = self.tab().current_repo().cloned() else { return Ok(()) };
+        let new_hidden = !repo.hidden;
+        self.cache.set_hidden(repo.id, new_hidden).await?;
+        let msg = if new_hidden {
+            format!("hid {}", repo.full_name())
+        } else {
+            format!("unhid {}", repo.full_name())
+        };
+        self.flash(&msg);
+        let repos = self.cache.list_repos().await?;
+        for tab in self.tabs.iter_mut() {
+            replace_repos_preserving_selection(tab, repos.clone());
+        }
+        if !self.show_hidden {
+            self.snap_repo_to_visible();
+        }
+        Ok(())
+    }
+
+    fn toggle_show_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.flash(if self.show_hidden {
+            "showing hidden repos"
+        } else {
+            "hiding hidden repos"
+        });
+        if !self.show_hidden {
+            self.snap_repo_to_visible();
+        }
     }
 
     async fn toggle_star(&mut self) -> Result<()> {

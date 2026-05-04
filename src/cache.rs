@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS repos (
     starred INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
     pinned_at TEXT,
+    hidden INTEGER NOT NULL DEFAULT 0,
     section TEXT NOT NULL DEFAULT 'active',
     pushed_at TEXT,
     updated_at TEXT,
@@ -149,7 +150,7 @@ impl Cache {
     pub async fn list_repos(&self) -> Result<Vec<Repo>> {
         let conn = self.inner.lock().await;
         let mut stmt = conn.prepare(
-            "SELECT id, owner, name, default_branch, is_private, starred, pinned, section,
+            "SELECT id, owner, name, default_branch, is_private, starred, pinned, hidden, section,
                     pushed_at, updated_at, last_activity_at, open_pr_count, open_issue_count, score,
                     node_id, release_source, release_source_path, releases_fetched_at
              FROM repos
@@ -181,6 +182,15 @@ impl Cache {
                 params![repo_id],
             )?;
         }
+        Ok(())
+    }
+
+    pub async fn set_hidden(&self, repo_id: i64, hidden: bool) -> Result<()> {
+        let conn = self.inner.lock().await;
+        conn.execute(
+            "UPDATE repos SET hidden = ?1 WHERE id = ?2",
+            params![hidden as i64, repo_id],
+        )?;
         Ok(())
     }
 
@@ -662,6 +672,10 @@ fn run_migrations(conn: &Connection) -> Result<()> {
     );
     let _ = conn.execute("ALTER TABLE repos ADD COLUMN pinned_at TEXT", []);
     let _ = conn.execute(
+        "ALTER TABLE repos ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
         "ALTER TABLE repos ADD COLUMN release_source TEXT NOT NULL DEFAULT 'unknown'",
         [],
     );
@@ -726,17 +740,18 @@ fn repo_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Repo> {
     let is_private: i64 = r.get(4)?;
     let starred: i64 = r.get(5)?;
     let pinned: i64 = r.get(6)?;
-    let section: String = r.get(7)?;
-    let pushed_at: Option<String> = r.get(8)?;
-    let updated_at: Option<String> = r.get(9)?;
-    let last_activity_at: Option<String> = r.get(10)?;
-    let open_pr_count: i64 = r.get(11)?;
-    let open_issue_count: i64 = r.get(12)?;
-    let score: f64 = r.get(13)?;
-    let node_id: Option<String> = r.get(14)?;
-    let release_source: String = r.get(15)?;
-    let release_source_path: Option<String> = r.get(16)?;
-    let releases_fetched_at: Option<String> = r.get(17)?;
+    let hidden: i64 = r.get(7)?;
+    let section: String = r.get(8)?;
+    let pushed_at: Option<String> = r.get(9)?;
+    let updated_at: Option<String> = r.get(10)?;
+    let last_activity_at: Option<String> = r.get(11)?;
+    let open_pr_count: i64 = r.get(12)?;
+    let open_issue_count: i64 = r.get(13)?;
+    let score: f64 = r.get(14)?;
+    let node_id: Option<String> = r.get(15)?;
+    let release_source: String = r.get(16)?;
+    let release_source_path: Option<String> = r.get(17)?;
+    let releases_fetched_at: Option<String> = r.get(18)?;
     Ok(Repo {
         id,
         owner,
@@ -745,6 +760,7 @@ fn repo_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Repo> {
         is_private: is_private != 0,
         starred: starred != 0,
         pinned: pinned != 0,
+        hidden: hidden != 0,
         section: section_from_str(&section),
         pushed_at: parse_opt_dt(pushed_at),
         updated_at: parse_opt_dt(updated_at),

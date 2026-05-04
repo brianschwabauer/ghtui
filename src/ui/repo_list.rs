@@ -55,7 +55,13 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn all_item(app: &App) -> ListItem<'static> {
-    let count: i64 = app.tab().repos.iter().map(|r| r.open_pr_count).sum();
+    let count: i64 = app
+        .tab()
+        .repos
+        .iter()
+        .filter(|r| app.show_hidden || !r.hidden)
+        .map(|r| r.open_pr_count)
+        .sum();
     let mut spans = vec![
         Span::styled("✦ ", Style::default().fg(MOCHA.peach)),
         Span::styled(
@@ -120,10 +126,15 @@ fn group_header(g: RepoGroup) -> ListItem<'static> {
 }
 
 fn repo_item(repo: &crate::models::Repo, max_width: usize) -> ListItem<'static> {
-    let dot = if repo.open_pr_count > 0 {
-        Span::styled(" ● ", Style::default().fg(MOCHA.peach))
+    let (name_color, dot_on_color, dot_off_color, count_color) = if repo.hidden {
+        (MOCHA.overlay1, MOCHA.overlay1, MOCHA.overlay0, MOCHA.overlay0)
     } else {
-        Span::styled(" ○ ", Style::default().fg(MOCHA.overlay0))
+        (MOCHA.text, MOCHA.peach, MOCHA.overlay0, MOCHA.subtext0)
+    };
+    let dot = if repo.open_pr_count > 0 {
+        Span::styled(" ● ", Style::default().fg(dot_on_color))
+    } else {
+        Span::styled(" ○ ", Style::default().fg(dot_off_color))
     };
     let count_str = if repo.open_pr_count > 0 {
         format!(" {}", repo.open_pr_count)
@@ -132,10 +143,10 @@ fn repo_item(repo: &crate::models::Repo, max_width: usize) -> ListItem<'static> 
     };
     let budget = max_width.saturating_sub(3 + count_str.chars().count());
     let name = elide_repo(&repo.owner, &repo.name, budget);
-    let count = Span::styled(count_str, Style::default().fg(MOCHA.subtext0));
+    let count = Span::styled(count_str, Style::default().fg(count_color));
     ListItem::new(Line::from(vec![
         dot,
-        Span::styled(name, Style::default().fg(MOCHA.text)),
+        Span::styled(name, Style::default().fg(name_color)),
         count,
     ]))
 }

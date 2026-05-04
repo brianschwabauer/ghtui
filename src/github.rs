@@ -1060,6 +1060,7 @@ fn parse_repo_node(n: &Value, viewer: &str, starred: bool) -> Option<Repo> {
         is_private,
         starred,
         pinned: false,
+        hidden: false,
         section,
         pushed_at,
         updated_at,
