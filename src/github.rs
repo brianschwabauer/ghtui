@@ -605,6 +605,17 @@ impl Github {
         Ok(())
     }
 
+    pub async fn pr_diff(&self, owner: &str, name: &str, number: u64) -> Result<String> {
+        use http::header::{HeaderMap, HeaderValue, ACCEPT};
+        let route = format!("/repos/{owner}/{name}/pulls/{number}");
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/vnd.github.diff"));
+        let resp = self.octo._get_with_headers(route, Some(headers)).await?;
+        let resp = octocrab::map_github_error(resp).await?;
+        let body = self.octo.body_to_string(resp).await?;
+        Ok(body)
+    }
+
     pub async fn list_issue_comments(
         &self,
         owner: &str,

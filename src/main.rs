@@ -4,6 +4,7 @@ mod app;
 mod auth;
 mod cache;
 mod config;
+mod diff;
 mod error;
 mod filter;
 mod github;
@@ -151,6 +152,10 @@ async fn main_loop(
     redraw.tick().await;
 
     loop {
+        if app.needs_full_redraw {
+            terminal.clear()?;
+            app.needs_full_redraw = false;
+        }
         terminal.draw(|f| ui::render(f, app))?;
 
         if let Some(cmd) = app.pending_suspend.take() {

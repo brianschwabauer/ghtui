@@ -384,6 +384,61 @@ pub struct App {
     pub pending_action: Option<PendingAction>,
     pub cd_file: Option<std::path::PathBuf>,
     pub show_closed: bool,
+    pub diff_view: Option<DiffView>,
+    pub needs_full_redraw: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffMode {
+    Unified,
+    Split,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffView {
+    pub repo_full_name: String,
+    pub number: i64,
+    pub title: String,
+    pub status: DiffStatus,
+    pub mode: DiffMode,
+    pub word_diff: bool,
+    pub scroll: u16,
+    pub h_scroll: u16,
+    pub max_scroll: std::cell::Cell<u16>,
+    pub file_collapsed: Vec<bool>,
+    pub file_starts: std::cell::RefCell<Vec<u16>>,
+}
+
+pub const DIFF_AUTO_COLLAPSE_LINES: usize = 500;
+
+#[derive(Debug, Clone)]
+pub enum DiffStatus {
+    Loading,
+    Loaded { files: Vec<crate::diff::DiffFile>, raw_lines: usize },
+    Error(String),
+}
+
+impl DiffView {
+    pub fn new(repo_full_name: String, number: i64, title: String) -> Self {
+        Self {
+            repo_full_name,
+            number,
+            title,
+            status: DiffStatus::Loading,
+            mode: DiffMode::Unified,
+            word_diff: true,
+            scroll: 0,
+            h_scroll: 0,
+            max_scroll: std::cell::Cell::new(0),
+            file_collapsed: Vec::new(),
+            file_starts: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    pub fn current_file_idx(&self) -> usize {
+        let starts = self.file_starts.borrow();
+        starts.iter().rposition(|&s| s <= self.scroll).unwrap_or(0)
+    }
 }
 
 pub struct SuspendCommand {
@@ -440,6 +495,8 @@ impl App {
             pending_action: None,
             cd_file,
             show_closed: false,
+            diff_view: None,
+            needs_full_redraw: false,
         })
     }
 
@@ -519,6 +576,31 @@ impl App {
                         self.tab_mut().readme = rd.content;
                     } else {
                         self.tab_mut().readme.clear();
+                    }
+                }
+            }
+            SyncEvent::PrDiffLoaded { repo_full_name, number, diff } => {
+                if let Some(view) = self.diff_view.as_mut() {
+                    if view.repo_full_name == repo_full_name && view.number == number {
+                        let raw_lines = diff.lines().count();
+                        let files = crate::diff::parse(&diff);
+                        view.file_collapsed = files
+                            .iter()
+                            .map(|f| {
+                                f.binary
+                                    || (f.additions() + f.deletions()) > DIFF_AUTO_COLLAPSE_LINES
+                            })
+                            .collect();
+                        view.file_starts.replace(Vec::new());
+                        view.status = DiffStatus::Loaded { files, raw_lines };
+                        view.scroll = 0;
+                    }
+                }
+            }
+            SyncEvent::PrDiffError { repo_full_name, number, error } => {
+                if let Some(view) = self.diff_view.as_mut() {
+                    if view.repo_full_name == repo_full_name && view.number == number {
+                        view.status = DiffStatus::Error(error);
                     }
                 }
             }
@@ -933,6 +1015,10 @@ impl App {
             self.should_quit = true;
             return Ok(());
         }
+        if self.diff_view.is_some() {
+            self.handle_diff_key(k).await?;
+            return Ok(());
+        }
         if !matches!(self.overlay, Overlay::None) {
             self.handle_overlay_key(k).await?;
             return Ok(());
@@ -942,6 +1028,117 @@ impl App {
             return Ok(());
         }
         self.handle_main_key(k).await
+    }
+
+    async fn handle_diff_key(&mut self, k: KeyEvent) -> Result<()> {
+        let Some(view) = self.diff_view.as_mut() else { return Ok(()) };
+        // Only structural changes (mode toggle, collapse, refetch) force a
+        // full redraw — scrolling alone is handled cleanly by the row
+        // painter so we avoid the visual flicker.
+        let mut need_clear = false;
+        match (k.code, k.modifiers) {
+            (KeyCode::PageDown, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+                let max = view.max_scroll.get();
+                view.scroll = view.scroll.saturating_add(15).min(max);
+            }
+            (KeyCode::PageUp, _) | (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                view.scroll = view.scroll.saturating_sub(15);
+            }
+            (KeyCode::Char('q'), _) | (KeyCode::Esc, _) | (KeyCode::Char('d'), _) => {
+                self.diff_view = None;
+                need_clear = true;
+            }
+            (KeyCode::Tab, _) => {
+                view.mode = match view.mode {
+                    DiffMode::Unified => DiffMode::Split,
+                    DiffMode::Split => DiffMode::Unified,
+                };
+                view.h_scroll = 0;
+                need_clear = true;
+            }
+            (KeyCode::Char('w'), _) => {
+                view.word_diff = !view.word_diff;
+                need_clear = true;
+            }
+            (KeyCode::Char('j'), _) | (KeyCode::Down, _) => {
+                let max = view.max_scroll.get();
+                view.scroll = view.scroll.saturating_add(1).min(max);
+            }
+            (KeyCode::Char('k'), _) | (KeyCode::Up, _) => {
+                view.scroll = view.scroll.saturating_sub(1);
+            }
+            (KeyCode::Char('g'), _) => {
+                view.scroll = 0;
+            }
+            (KeyCode::Char('G'), _) => {
+                view.scroll = view.max_scroll.get();
+            }
+            (KeyCode::Char('h'), _) | (KeyCode::Left, _) => {
+                view.h_scroll = view.h_scroll.saturating_sub(8);
+            }
+            (KeyCode::Char('l'), _) | (KeyCode::Right, _) => {
+                view.h_scroll = view.h_scroll.saturating_add(8);
+            }
+            (KeyCode::Char('0'), _) => {
+                view.h_scroll = 0;
+            }
+            (KeyCode::Char(']'), _) | (KeyCode::Char('}'), _) => {
+                let starts: Vec<u16> = view.file_starts.borrow().clone();
+                if !starts.is_empty() {
+                    let cur = starts.iter().rposition(|&s| s <= view.scroll).unwrap_or(0);
+                    if cur + 1 < starts.len() {
+                        view.scroll = starts[cur + 1];
+                    } else {
+                        view.scroll = view.max_scroll.get();
+                    }
+                }
+            }
+            (KeyCode::Char('['), _) | (KeyCode::Char('{'), _) => {
+                let starts: Vec<u16> = view.file_starts.borrow().clone();
+                if !starts.is_empty() {
+                    let cur = starts.iter().rposition(|&s| s <= view.scroll).unwrap_or(0);
+                    if cur > 0 {
+                        view.scroll = starts[cur - 1];
+                    } else {
+                        view.scroll = 0;
+                    }
+                }
+            }
+            (KeyCode::Enter, _) | (KeyCode::Char(' '), _) => {
+                let starts: Vec<u16> = view.file_starts.borrow().clone();
+                if !starts.is_empty() {
+                    let cur = starts.iter().rposition(|&s| s <= view.scroll).unwrap_or(0);
+                    if let Some(c) = view.file_collapsed.get_mut(cur) {
+                        *c = !*c;
+                        view.scroll = starts[cur];
+                        need_clear = true;
+                    }
+                }
+            }
+            (KeyCode::Char('z'), _) => {
+                let any_open = view.file_collapsed.iter().any(|c| !*c);
+                for c in view.file_collapsed.iter_mut() {
+                    *c = any_open;
+                }
+                view.scroll = 0;
+                need_clear = true;
+            }
+            (KeyCode::Char('R'), _) => {
+                let (rfn, num) = (view.repo_full_name.clone(), view.number);
+                view.status = DiffStatus::Loading;
+                let (owner, name, _) = parse_repo(&rfn, num as u64);
+                let _ = self
+                    .sync_tx
+                    .send(crate::sync::SyncRequest::FetchPrDiff { owner, name, number: num })
+                    .await;
+                need_clear = true;
+            }
+            _ => {}
+        }
+        if need_clear {
+            self.needs_full_redraw = true;
+        }
+        Ok(())
     }
 
     async fn handle_main_key(&mut self, k: KeyEvent) -> Result<()> {
@@ -2219,11 +2416,32 @@ impl App {
     }
 
     async fn show_diff_for(&mut self, pr: &PullRequest) {
-        let (owner, name, number) = parse_repo(&pr.repo_full_name, pr.number as u64);
-        self.pending_suspend = Some(SuspendCommand {
-            program: "sh".into(),
-            args: vec!["-c".into(), diff_command(&owner, &name, number)],
-        });
+        let (owner, name, _number) = parse_repo(&pr.repo_full_name, pr.number as u64);
+        let title = format!("#{} {}", pr.number, pr.title);
+
+        // Preserve view preferences (mode, word_diff) when reopening the same PR.
+        let preserved = self
+            .diff_view
+            .as_ref()
+            .filter(|v| v.repo_full_name == pr.repo_full_name && v.number == pr.number)
+            .map(|v| (v.mode, v.word_diff));
+
+        let mut view = DiffView::new(pr.repo_full_name.clone(), pr.number, title);
+        if let Some((mode, word)) = preserved {
+            view.mode = mode;
+            view.word_diff = word;
+        }
+        self.diff_view = Some(view);
+        self.needs_full_redraw = true;
+
+        let _ = self
+            .sync_tx
+            .send(crate::sync::SyncRequest::FetchPrDiff {
+                owner,
+                name,
+                number: pr.number,
+            })
+            .await;
     }
 
     async fn start_new_pr(&mut self) -> Result<()> {
@@ -2301,17 +2519,6 @@ pub fn target_state(t: &Target) -> &str {
     match t {
         Target::Pr(p) => &p.state,
         Target::Issue(i) => &i.state,
-    }
-}
-
-pub fn diff_command(owner: &str, name: &str, number: u64) -> String {
-    let base = format!("gh pr diff {} -R {}/{}", number, owner, name);
-    if which::which("delta").is_ok() {
-        format!("{} | delta --paging=always", base)
-    } else if which::which("bat").is_ok() {
-        format!("{} | bat --paging=always --language=diff --style=plain --color=always", base)
-    } else {
-        format!("{} | less -R", base)
     }
 }
 

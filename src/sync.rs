@@ -20,6 +20,7 @@ pub enum SyncRequest {
     RefreshIssues { repo_id: i64, query: String },
     RefreshReadme { repo_id: i64, owner: String, name: String },
     FetchPrComments { owner: String, name: String, number: i64 },
+    FetchPrDiff { owner: String, name: String, number: i64 },
     RefreshAllPrs { query: String },
     LoadMorePrs { repo_id: i64, query: String, cursor: String },
     LoadMoreIssues { repo_id: i64, query: String, cursor: String },
@@ -49,6 +50,8 @@ pub enum SyncEvent {
     },
     ReadmeUpdated(i64),
     PrCommentsLoaded { number: i64, comments: Vec<Comment> },
+    PrDiffLoaded { repo_full_name: String, number: i64, diff: String },
+    PrDiffError { repo_full_name: String, number: i64, error: String },
     AllPrsUpdated {
         prs: Vec<crate::models::PullRequest>,
         end_cursor: Option<String>,
@@ -123,6 +126,9 @@ impl Syncer {
             }
             SyncRequest::FetchPrComments { owner, name, number } => {
                 self.fetch_pr_comments(owner, name, *number).await
+            }
+            SyncRequest::FetchPrDiff { owner, name, number } => {
+                self.fetch_pr_diff(owner, name, *number).await
             }
             SyncRequest::RefreshAllPrs { query } => self.fetch_all_prs(query, None).await,
             SyncRequest::LoadMorePrs { repo_id, query, cursor } => {
@@ -228,6 +234,29 @@ impl Syncer {
         Ok(())
     }
 
+    async fn fetch_pr_diff(&self, owner: &str, name: &str, number: i64) -> Result<()> {
+        let repo_full_name = format!("{}/{}", owner, name);
+        match self.gh.pr_diff(owner, name, number as u64).await {
+            Ok(diff) => {
+                let _ = self
+                    .events
+                    .send(SyncEvent::PrDiffLoaded { repo_full_name, number, diff })
+                    .await;
+            }
+            Err(e) => {
+                let _ = self
+                    .events
+                    .send(SyncEvent::PrDiffError {
+                        repo_full_name,
+                        number,
+                        error: e.to_string(),
+                    })
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
     async fn fetch_all_prs(&self, query: &str, cursor: Option<String>) -> Result<()> {
         let initial_user_request = cursor.is_none();
         let mut current_cursor = cursor;
@@ -277,6 +306,7 @@ fn req_key(r: &SyncRequest) -> String {
         SyncRequest::RefreshIssues { repo_id, query } => format!("issues:{}:{}", repo_id, query),
         SyncRequest::RefreshReadme { repo_id, .. } => format!("readme:{}", repo_id),
         SyncRequest::FetchPrComments { number, .. } => format!("comments:{}", number),
+        SyncRequest::FetchPrDiff { owner, name, number } => format!("diff:{}/{}#{}", owner, name, number),
         SyncRequest::RefreshAllPrs { query } => format!("all_prs:{}", query),
         SyncRequest::LoadMorePrs { repo_id, cursor, query } => {
             format!("prs:more:{}:{}:{}", repo_id, cursor, query)

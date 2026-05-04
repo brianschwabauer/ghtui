@@ -89,7 +89,7 @@ fn pr_action_hint(pr: &PullRequest) -> String {
             "[a] approve",
             "[A] request changes",
             "[c] comment",
-            "[d] diff",
+            "[d] inline diff",
             "[r] rename",
             "[D] close",
         ]);
@@ -97,11 +97,11 @@ fn pr_action_hint(pr: &PullRequest) -> String {
         parts.extend([
             "[U] reopen",
             "[c] comment",
-            "[d] diff",
+            "[d] inline diff",
             "[r] rename",
         ]);
     } else {
-        parts.extend(["[c] comment", "[d] diff"]);
+        parts.extend(["[c] comment", "[d] inline diff"]);
     }
     parts.extend(["[o] open", "[y] yank"]);
     parts.join("   ")

@@ -1,3 +1,4 @@
+pub mod diff;
 pub mod help;
 pub mod markdown;
 pub mod middle;
@@ -97,6 +98,10 @@ pub fn render(f: &mut Frame, app: &App) {
         Overlay::Confirm(kind) => overlays::render_confirm(f, app, area, kind),
         Overlay::Input(kind) => overlays::render_input(f, app, area, kind),
         Overlay::None => {}
+    }
+
+    if app.diff_view.is_some() {
+        diff::render(f, app, area);
     }
 }
 

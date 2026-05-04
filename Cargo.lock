@@ -793,6 +793,7 @@ dependencies = [
  "dirs 5.0.1",
  "futures",
  "fuzzy-matcher",
+ "http",
  "octocrab",
  "open",
  "pulldown-cmark",
@@ -812,6 +813,8 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "tui-input",
+ "unicode-segmentation",
+ "unicode-width 0.2.0",
  "url",
  "which",
 ]
