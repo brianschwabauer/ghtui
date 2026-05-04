@@ -627,7 +627,7 @@ impl App {
                 }
                 self.refresh_current_view().await?;
             }
-            SyncEvent::PrsUpdated { repo_id, prs, end_cursor, has_more, total, append } => {
+            SyncEvent::PrsUpdated { repo_id, prs, end_cursor, has_more, total, append: _ } => {
                 for tab in self.tabs.iter_mut() {
                     tab.prs_loaded.insert(repo_id);
                     let st = tab.pr_pages.entry(Some(repo_id)).or_default();
@@ -639,16 +639,17 @@ impl App {
                 let matches = self.tab().current_repo().map(|r| r.id == repo_id).unwrap_or(false);
                 self.refresh_detail_from(&prs, None);
                 if matches {
-                    let merged = if append {
-                        merge_prs_append(self.tab().prs.clone(), prs)
-                    } else {
-                        prs
-                    };
-                    replace_prs_preserving_selection(self.tab_mut(), merged);
+                    // Use cache as source of truth: a single response page is
+                    // sorted by updated_at and can omit older-but-still-open
+                    // PRs when closed PRs were touched recently. The cache
+                    // accumulates open + closed across syncs; reloading here
+                    // keeps prior PRs from disappearing.
+                    let cached = self.cache.list_prs(repo_id).await?;
+                    replace_prs_preserving_selection(self.tab_mut(), cached);
                     self.snap_pr_to_visible();
                 }
             }
-            SyncEvent::IssuesUpdated { repo_id, issues, end_cursor, has_more, total, append } => {
+            SyncEvent::IssuesUpdated { repo_id, issues, end_cursor, has_more, total, append: _ } => {
                 for tab in self.tabs.iter_mut() {
                     tab.issues_loaded.insert(repo_id);
                     let st = tab.issue_pages.entry(repo_id).or_default();
@@ -660,12 +661,8 @@ impl App {
                 let matches = self.tab().current_repo().map(|r| r.id == repo_id).unwrap_or(false);
                 self.refresh_detail_from(&[], Some(&issues));
                 if matches {
-                    let merged = if append {
-                        merge_issues_append(self.tab().issues.clone(), issues)
-                    } else {
-                        issues
-                    };
-                    replace_issues_preserving_selection(self.tab_mut(), merged);
+                    let cached = self.cache.list_issues(repo_id).await?;
+                    replace_issues_preserving_selection(self.tab_mut(), cached);
                     self.snap_issue_to_visible();
                 }
             }
@@ -2487,10 +2484,15 @@ impl App {
             let tab = self.tab_mut();
             tab.pr_pages.clear();
             tab.issue_pages.clear();
-            tab.all_prs.clear();
-            tab.prs.clear();
-            tab.issues.clear();
+            tab.all_prs_loaded = false;
+            tab.prs_loaded.clear();
+            tab.issues_loaded.clear();
         }
+        // Reload the visible list from cache so the user keeps seeing the
+        // PRs/issues they had during the refetch; the show_closed flag
+        // changes the filter immediately, and any PRs newly relevant under
+        // the new mode will be merged in once sync responds.
+        self.refresh_current_view().await?;
         self.request_view_data().await?;
         Ok(())
     }

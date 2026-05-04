@@ -92,9 +92,11 @@ fn render_pr_list(
     let visible = app.filtered_pr_indices();
     if prs.is_empty() {
         let msg = if loaded {
-            "no open pull requests"
+            if app.show_closed { "no pull requests" } else { "no open pull requests" }
+        } else if app.show_closed {
+            "Loading all pull requests…"
         } else {
-            "Loading pull requests…"
+            "Loading open pull requests…"
         };
         f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), list_area);
         render_load_more_hint(f, hint_area, page, prs.len());
@@ -222,7 +224,13 @@ fn render_issue_list(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
     let (list_area, hint_area) = split_for_hint(area, page);
     let visible = app.filtered_issue_indices();
     if issues.is_empty() {
-        let msg = if loaded { "no open issues" } else { "Loading issues…" };
+        let msg = if loaded {
+            if app.show_closed { "no issues" } else { "no open issues" }
+        } else if app.show_closed {
+            "Loading all issues…"
+        } else {
+            "Loading open issues…"
+        };
         f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), list_area);
         render_load_more_hint(f, hint_area, page, issues.len());
         return;
