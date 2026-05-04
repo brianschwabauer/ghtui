@@ -3,6 +3,8 @@
 A fast, minimal terminal UI for managing GitHub. Three panes, single-letter
 commands, instant rendering — inspired by [yazi](https://github.com/sxyazi/yazi).
 
+![A short screen recording of ghtui in action](assets/ghtui-screen-recording.avif)
+
 ```
 ┌─ Repos ──────────┬─ Pull Requests ──────────┬─ Preview ──────────────┐
 │   ✦ All       7  │  #142 Fix login redirect │ Title: Fix login...    │
