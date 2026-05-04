@@ -99,10 +99,25 @@ fn url_for_focus(app: &App) -> Option<String> {
     }
     match app.tab().pane {
         crate::app::Pane::Repos => app.tab().current_repo().map(|r| r.html_url()),
-        crate::app::Pane::Middle => match app.tab().view {
-            RepoView::Prs => app.tab().current_pr().map(|p| p.html_url()),
-            RepoView::Issues => app.tab().current_issue().map(|i| i.html_url()),
-            RepoView::Readme => app.tab().current_repo().map(|r| r.html_url()),
-        },
+        crate::app::Pane::Middle => {
+            if app.tab().is_feed_view() {
+                return app
+                    .tab()
+                    .feed
+                    .get(app.tab().feed_idx)
+                    .map(|e| e.url.clone())
+                    .filter(|u| !u.is_empty());
+            }
+            match app.tab().view {
+                RepoView::Prs => app.tab().current_pr().map(|p| p.html_url()),
+                RepoView::Issues => app.tab().current_issue().map(|i| i.html_url()),
+                RepoView::Releases => app
+                    .tab()
+                    .current_release()
+                    .map(|e| e.url.clone())
+                    .filter(|u| !u.is_empty()),
+                RepoView::Readme => app.tab().current_repo().map(|r| r.html_url()),
+            }
+        }
     }
 }

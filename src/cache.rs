@@ -6,7 +6,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use tokio::sync::Mutex;
 
 use crate::error::Result;
-use crate::models::{CiState, Issue, PullRequest, Readme, Repo, ReviewState, Section};
+use crate::models::{
+    CiState, Issue, PullRequest, Readme, ReleaseEntry, ReleaseKind, ReleaseSource, Repo,
+    ReviewState, Section,
+};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repos (
@@ -94,6 +97,24 @@ CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS releases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    version TEXT,
+    title TEXT,
+    body TEXT NOT NULL DEFAULT '',
+    published_at TEXT,
+    url TEXT NOT NULL DEFAULT '',
+    external_id TEXT NOT NULL DEFAULT '',
+    is_prerelease INTEGER NOT NULL DEFAULT 0,
+    fetched_at TEXT,
+    UNIQUE(repo_id, kind, external_id),
+    FOREIGN KEY (repo_id) REFERENCES repos(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS releases_repo_published ON releases (repo_id, published_at DESC);
+CREATE INDEX IF NOT EXISTS releases_published ON releases (published_at DESC);
 "#;
 
 #[derive(Clone)]
@@ -129,7 +150,8 @@ impl Cache {
         let conn = self.inner.lock().await;
         let mut stmt = conn.prepare(
             "SELECT id, owner, name, default_branch, is_private, starred, pinned, section,
-                    pushed_at, updated_at, last_activity_at, open_pr_count, open_issue_count, score
+                    pushed_at, updated_at, last_activity_at, open_pr_count, open_issue_count, score,
+                    node_id, release_source, release_source_path, releases_fetched_at
              FROM repos
              ORDER BY
                pinned DESC,
@@ -170,8 +192,8 @@ impl Cache {
                 "INSERT INTO repos
                     (id, owner, name, default_branch, is_private, starred, section,
                      pushed_at, updated_at, last_activity_at,
-                     open_pr_count, open_issue_count, score, fetched_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                     open_pr_count, open_issue_count, score, fetched_at, node_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(id) DO UPDATE SET
                     owner=excluded.owner,
                     name=excluded.name,
@@ -185,7 +207,8 @@ impl Cache {
                     open_pr_count=excluded.open_pr_count,
                     open_issue_count=excluded.open_issue_count,
                     score=excluded.score,
-                    fetched_at=excluded.fetched_at",
+                    fetched_at=excluded.fetched_at,
+                    node_id=COALESCE(excluded.node_id, repos.node_id)",
                 params![
                     r.id,
                     r.owner,
@@ -201,10 +224,159 @@ impl Cache {
                     r.open_issue_count,
                     r.score,
                     Utc::now().to_rfc3339(),
+                    r.node_id,
                 ],
             )?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    pub async fn set_release_source(
+        &self,
+        repo_id: i64,
+        source: ReleaseSource,
+        path: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.inner.lock().await;
+        conn.execute(
+            "UPDATE repos SET release_source = ?1, release_source_path = ?2,
+                              releases_fetched_at = ?3
+             WHERE id = ?4",
+            params![source.as_str(), path, Utc::now().to_rfc3339(), repo_id],
+        )?;
+        Ok(())
+    }
+
+    pub async fn list_releases(&self, repo_id: i64) -> Result<Vec<ReleaseEntry>> {
+        let conn = self.inner.lock().await;
+        let full_name = repo_full_name(&conn, repo_id)?.unwrap_or_default();
+        let mut stmt = conn.prepare(
+            "SELECT repo_id, kind, version, title, body, published_at, url,
+                    external_id, is_prerelease
+             FROM releases
+             WHERE repo_id = ?1
+             ORDER BY published_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![repo_id], |r| release_from_row(r, &full_name))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub async fn list_feed(&self, limit: i64) -> Result<Vec<ReleaseEntry>> {
+        let conn = self.inner.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT rl.repo_id, rl.kind, rl.version, rl.title, rl.body, rl.published_at,
+                    rl.url, rl.external_id, rl.is_prerelease,
+                    r.owner, r.name
+             FROM releases rl
+             JOIN repos r ON r.id = rl.repo_id
+             WHERE rl.kind != 'commit'
+             ORDER BY rl.published_at DESC, rl.id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |row| {
+            let owner: String = row.get(9)?;
+            let name: String = row.get(10)?;
+            let full = format!("{}/{}", owner, name);
+            release_from_row(row, &full)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub async fn count_feed_unread(&self, since: Option<DateTime<Utc>>) -> Result<i64> {
+        let conn = self.inner.lock().await;
+        let count: i64 = if let Some(s) = since {
+            conn.query_row(
+                "SELECT COUNT(*) FROM releases
+                 WHERE kind != 'commit' AND published_at IS NOT NULL AND published_at > ?1",
+                params![s.to_rfc3339()],
+                |r| r.get(0),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM releases WHERE kind != 'commit'",
+                [],
+                |r| r.get(0),
+            )?
+        };
+        Ok(count)
+    }
+
+    pub async fn upsert_releases(
+        &self,
+        repo_id: i64,
+        entries: &[ReleaseEntry],
+        reconcile_kind: Option<ReleaseKind>,
+    ) -> Result<()> {
+        let mut conn = self.inner.lock().await;
+        let tx = conn.transaction()?;
+        if let Some(kind) = reconcile_kind {
+            tx.execute(
+                "DELETE FROM releases WHERE repo_id = ?1 AND kind = ?2",
+                params![repo_id, kind.as_str()],
+            )?;
+        }
+        for e in entries {
+            tx.execute(
+                "INSERT INTO releases
+                    (repo_id, kind, version, title, body, published_at, url,
+                     external_id, is_prerelease, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(repo_id, kind, external_id) DO UPDATE SET
+                    version=excluded.version,
+                    title=excluded.title,
+                    body=excluded.body,
+                    published_at=excluded.published_at,
+                    url=excluded.url,
+                    is_prerelease=excluded.is_prerelease,
+                    fetched_at=excluded.fetched_at",
+                params![
+                    repo_id,
+                    e.kind.as_str(),
+                    e.version,
+                    e.title,
+                    e.body,
+                    e.published_at.map(|d| d.to_rfc3339()),
+                    e.url,
+                    e.external_id,
+                    e.is_prerelease as i64,
+                    Utc::now().to_rfc3339(),
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE repos SET releases_fetched_at = ?1 WHERE id = ?2",
+            params![Utc::now().to_rfc3339(), repo_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub async fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.inner.lock().await;
+        let v = conn
+            .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        Ok(v)
+    }
+
+    pub async fn set_kv(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.inner.lock().await;
+        conn.execute(
+            "INSERT INTO kv (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
         Ok(())
     }
 
@@ -489,6 +661,16 @@ fn run_migrations(conn: &Connection) -> Result<()> {
         [],
     );
     let _ = conn.execute("ALTER TABLE repos ADD COLUMN pinned_at TEXT", []);
+    let _ = conn.execute(
+        "ALTER TABLE repos ADD COLUMN release_source TEXT NOT NULL DEFAULT 'unknown'",
+        [],
+    );
+    let _ = conn.execute("ALTER TABLE repos ADD COLUMN release_source_path TEXT", []);
+    let _ = conn.execute("ALTER TABLE repos ADD COLUMN node_id TEXT", []);
+    let _ = conn.execute(
+        "ALTER TABLE repos ADD COLUMN releases_fetched_at TEXT",
+        [],
+    );
     Ok(())
 }
 
@@ -551,6 +733,10 @@ fn repo_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Repo> {
     let open_pr_count: i64 = r.get(11)?;
     let open_issue_count: i64 = r.get(12)?;
     let score: f64 = r.get(13)?;
+    let node_id: Option<String> = r.get(14)?;
+    let release_source: String = r.get(15)?;
+    let release_source_path: Option<String> = r.get(16)?;
+    let releases_fetched_at: Option<String> = r.get(17)?;
     Ok(Repo {
         id,
         owner,
@@ -566,6 +752,34 @@ fn repo_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Repo> {
         open_pr_count,
         open_issue_count,
         score,
+        node_id,
+        release_source: ReleaseSource::from_str(&release_source),
+        release_source_path,
+        releases_fetched_at: parse_opt_dt(releases_fetched_at),
+    })
+}
+
+fn release_from_row(r: &rusqlite::Row<'_>, repo_full: &str) -> rusqlite::Result<ReleaseEntry> {
+    let repo_id: i64 = r.get(0)?;
+    let kind: String = r.get(1)?;
+    let version: Option<String> = r.get(2)?;
+    let title: Option<String> = r.get(3)?;
+    let body: String = r.get(4)?;
+    let published_at: Option<String> = r.get(5)?;
+    let url: String = r.get(6)?;
+    let external_id: String = r.get(7)?;
+    let is_prerelease: i64 = r.get(8)?;
+    Ok(ReleaseEntry {
+        repo_id,
+        repo_full_name: repo_full.to_string(),
+        kind: ReleaseKind::from_str(&kind),
+        version,
+        title,
+        body,
+        published_at: parse_opt_dt(published_at),
+        url,
+        external_id,
+        is_prerelease: is_prerelease != 0,
     })
 }
 

@@ -7,7 +7,7 @@ use tokio::time::interval;
 use crate::cache::Cache;
 use crate::error::Result;
 use crate::github::Github;
-use crate::models::{Comment, SyncStatus};
+use crate::models::{Comment, ReleaseEntry, ReleaseKind, ReleaseSource, SyncStatus};
 
 pub const PAGE_SIZE: i32 = 50;
 pub const ALL_PAGE_SIZE: i32 = 100;
@@ -25,6 +25,8 @@ pub enum SyncRequest {
     LoadMorePrs { repo_id: i64, query: String, cursor: String },
     LoadMoreIssues { repo_id: i64, query: String, cursor: String },
     LoadMoreAllPrs { query: String, cursor: String },
+    RefreshReleases { repo_id: i64, owner: String, name: String, allow_commits: bool },
+    RefreshFeed,
     Tick,
 }
 
@@ -59,6 +61,8 @@ pub enum SyncEvent {
         total: i64,
         append: bool,
     },
+    ReleasesUpdated { repo_id: i64 },
+    FeedUpdated,
     Error(String),
 }
 
@@ -140,6 +144,10 @@ impl Syncer {
             SyncRequest::LoadMoreAllPrs { query, cursor } => {
                 self.fetch_all_prs(query, Some(cursor.clone())).await
             }
+            SyncRequest::RefreshReleases { repo_id, owner, name, allow_commits } => {
+                self.refresh_releases(*repo_id, owner, name, *allow_commits).await
+            }
+            SyncRequest::RefreshFeed => self.refresh_feed().await,
         };
         in_flight.remove(&key);
         match res {
@@ -257,6 +265,139 @@ impl Syncer {
         Ok(())
     }
 
+    async fn refresh_releases(
+        &self,
+        repo_id: i64,
+        owner: &str,
+        name: &str,
+        allow_commits: bool,
+    ) -> Result<()> {
+        // Resolve or detect the source.
+        let mut source = self.lookup_release_source(repo_id).await;
+        let mut path = self.lookup_release_source_path(repo_id).await;
+        if matches!(source, ReleaseSource::Unknown) {
+            if let Ok((s, p)) = self.gh.detect_release_source(owner, name).await {
+                source = s;
+                path = p;
+                let _ = self.cache.set_release_source(repo_id, source, path.as_deref()).await;
+            }
+        }
+
+        let entries: Vec<ReleaseEntry> = match source {
+            ReleaseSource::Releases => {
+                let mut entries = self.gh.list_releases(owner, name, 50).await?;
+                for e in entries.iter_mut() {
+                    e.repo_id = repo_id;
+                }
+                entries
+            }
+            ReleaseSource::Tags => {
+                let mut entries = self.gh.list_tags(owner, name, 50).await?;
+                for e in entries.iter_mut() {
+                    e.repo_id = repo_id;
+                }
+                entries
+            }
+            ReleaseSource::Changelog => {
+                let p = path.clone().unwrap_or_default();
+                if p.is_empty() {
+                    Vec::new()
+                } else {
+                    let md = self.gh.get_file_content(owner, name, &p).await?;
+                    let url = format!(
+                        "https://github.com/{}/{}/blob/HEAD/{}",
+                        owner, name, p
+                    );
+                    let full = format!("{}/{}", owner, name);
+                    crate::changelog::parse(repo_id, &full, &url, &md)
+                }
+            }
+            ReleaseSource::Commits if allow_commits => {
+                let mut entries = self.gh.list_recent_commits(owner, name, 30).await?;
+                for e in entries.iter_mut() {
+                    e.repo_id = repo_id;
+                }
+                entries
+            }
+            ReleaseSource::None if allow_commits => {
+                // Last-ditch: show recent commits per the user's "per-repo
+                // fallback" preference.
+                let mut entries = self.gh.list_recent_commits(owner, name, 30).await?;
+                for e in entries.iter_mut() {
+                    e.repo_id = repo_id;
+                }
+                if !entries.is_empty() {
+                    let _ = self
+                        .cache
+                        .set_release_source(repo_id, ReleaseSource::Commits, None)
+                        .await;
+                }
+                entries
+            }
+            _ => Vec::new(),
+        };
+
+        let kind = entries.first().map(|e| e.kind);
+        self.cache.upsert_releases(repo_id, &entries, kind).await?;
+        self.cache
+            .record_sync(&format!("releases:{}", repo_id), "ok")
+            .await?;
+        let _ = self
+            .events
+            .send(SyncEvent::ReleasesUpdated { repo_id })
+            .await;
+        Ok(())
+    }
+
+    async fn lookup_release_source(&self, repo_id: i64) -> ReleaseSource {
+        let repos = self.cache.list_repos().await.unwrap_or_default();
+        repos
+            .into_iter()
+            .find(|r| r.id == repo_id)
+            .map(|r| r.release_source)
+            .unwrap_or(ReleaseSource::Unknown)
+    }
+
+    async fn lookup_release_source_path(&self, repo_id: i64) -> Option<String> {
+        let repos = self.cache.list_repos().await.unwrap_or_default();
+        repos
+            .into_iter()
+            .find(|r| r.id == repo_id)
+            .and_then(|r| r.release_source_path)
+    }
+
+    async fn refresh_feed(&self) -> Result<()> {
+        let repos = self.cache.list_repos().await?;
+        // Owned + org + starred — every repo we know about.
+        let with_node: Vec<(i64, String)> = repos
+            .iter()
+            .filter_map(|r| r.node_id.clone().map(|n| (r.id, n)))
+            .collect();
+        if with_node.is_empty() {
+            return Ok(());
+        }
+        let by_repo = self.gh.fetch_feed_releases(&with_node, 5).await?;
+        for (repo_id, mut entries) in by_repo {
+            for e in entries.iter_mut() {
+                e.repo_id = repo_id;
+            }
+            // Always reconcile the GhRelease slice for feed sync — keeps our
+            // copy aligned with the upstream "latest few".
+            self.cache
+                .upsert_releases(repo_id, &entries, Some(ReleaseKind::GhRelease))
+                .await?;
+            if !entries.is_empty() {
+                let _ = self
+                    .cache
+                    .set_release_source(repo_id, ReleaseSource::Releases, None)
+                    .await;
+            }
+        }
+        self.cache.record_sync("feed", "ok").await?;
+        let _ = self.events.send(SyncEvent::FeedUpdated).await;
+        Ok(())
+    }
+
     async fn fetch_all_prs(&self, query: &str, cursor: Option<String>) -> Result<()> {
         let initial_user_request = cursor.is_none();
         let mut current_cursor = cursor;
@@ -317,5 +458,9 @@ fn req_key(r: &SyncRequest) -> String {
         SyncRequest::LoadMoreAllPrs { cursor, query } => {
             format!("all_prs:more:{}:{}", cursor, query)
         }
+        SyncRequest::RefreshReleases { repo_id, allow_commits, .. } => {
+            format!("releases:{}:{}", repo_id, allow_commits)
+        }
+        SyncRequest::RefreshFeed => "feed".into(),
     }
 }

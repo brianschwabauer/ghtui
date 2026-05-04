@@ -39,11 +39,22 @@ pub const GROUPS: &[Group<'static>] = &[
     Group {
         title: "Repo views",
         items: &[
-            ("Tab", "cycle PRs → Issues → README"),
+            ("Tab", "cycle PRs → Issues → Releases → README"),
             ("p", "switch to PRs"),
             ("i", "switch to Issues"),
+            ("v", "switch to Releases (versions)"),
             ("n", "new PR / new Issue (depends on view)"),
             ("enter", "open detail"),
+        ],
+    },
+    Group {
+        title: "Releases / Feed",
+        items: &[
+            ("v", "Releases view (per repo)"),
+            ("⚡ Feed", "second row under ✦ All — recent changes across all repos"),
+            ("enter / l", "open release / commit / changelog entry in browser"),
+            ("o", "open in browser"),
+            ("y", "yank URL"),
         ],
     },
     Group {

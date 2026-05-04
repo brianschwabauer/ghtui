@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
-use crate::models::{CiState, Comment, Issue, PullRequest, Repo, ReviewState, Section};
+use crate::models::{
+    CiState, Comment, Issue, PullRequest, ReleaseEntry, ReleaseKind, Repo, ReviewState, Section,
+};
 
 const SEARCH_PR_QUERY: &str = r#"
 query($q: String!, $cursor: String, $first: Int!) {
@@ -75,7 +77,7 @@ impl Github {
                              orderBy: {field: PUSHED_AT, direction: DESC}) {
                     pageInfo { hasNextPage endCursor }
                     nodes {
-                        databaseId name owner { login } isPrivate
+                        id databaseId name owner { login } isPrivate
                         defaultBranchRef { name }
                         pushedAt updatedAt
                         pullRequests(states: OPEN) { totalCount }
@@ -127,7 +129,7 @@ impl Github {
                                     orderBy: {field: STARRED_AT, direction: DESC}) {
                     pageInfo { hasNextPage endCursor }
                     nodes {
-                        databaseId name owner { login } isPrivate
+                        id databaseId name owner { login } isPrivate
                         defaultBranchRef { name }
                         pushedAt updatedAt
                         pullRequests(states: OPEN) { totalCount }
@@ -616,6 +618,322 @@ impl Github {
         Ok(body)
     }
 
+    pub async fn list_releases(
+        &self,
+        owner: &str,
+        name: &str,
+        limit: i32,
+    ) -> Result<Vec<ReleaseEntry>> {
+        let query = r#"
+        query($owner: String!, $name: String!, $first: Int!) {
+            repository(owner: $owner, name: $name) {
+                releases(first: $first, orderBy: {field: CREATED_AT, direction: DESC}) {
+                    nodes {
+                        id name tagName isDraft isPrerelease
+                        publishedAt createdAt
+                        descriptionHTML
+                        description
+                        url
+                    }
+                }
+            }
+        }"#;
+        let body = json!({
+            "query": query,
+            "variables": { "owner": owner, "name": name, "first": limit }
+        });
+        let resp: Value = self.octo.graphql(&body).await?;
+        let nodes = resp
+            .pointer("/data/repository/releases/nodes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let full = format!("{}/{}", owner, name);
+        let mut out = Vec::new();
+        for n in nodes {
+            if n.get("isDraft").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            if let Some(e) = parse_release_node(&n, 0, &full) {
+                out.push(e);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn list_tags(
+        &self,
+        owner: &str,
+        name: &str,
+        limit: i32,
+    ) -> Result<Vec<ReleaseEntry>> {
+        let query = r#"
+        query($owner: String!, $name: String!, $first: Int!) {
+            repository(owner: $owner, name: $name) {
+                refs(refPrefix: "refs/tags/", first: $first,
+                     orderBy: {field: TAG_COMMIT_DATE, direction: DESC}) {
+                    nodes {
+                        name
+                        target {
+                            __typename
+                            ... on Tag {
+                                tagger { date }
+                                target { ... on Commit { committedDate oid } }
+                            }
+                            ... on Commit { committedDate oid }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let body = json!({
+            "query": query,
+            "variables": { "owner": owner, "name": name, "first": limit }
+        });
+        let resp: Value = self.octo.graphql(&body).await?;
+        let nodes = resp
+            .pointer("/data/repository/refs/nodes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let full = format!("{}/{}", owner, name);
+        let mut out = Vec::new();
+        for n in nodes {
+            if let Some(e) = parse_tag_node(&n, &full) {
+                out.push(e);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn find_changelog(&self, owner: &str, name: &str) -> Result<Option<String>> {
+        let route = format!("/repos/{owner}/{name}/contents");
+        let resp: Result<Value> =
+            self.octo.get(&route, None::<&()>).await.map_err(Error::from);
+        let arr = match resp {
+            Ok(v) => v.as_array().cloned().unwrap_or_default(),
+            Err(_) => return Ok(None),
+        };
+        let candidates = [
+            "changelog.md",
+            "changelog",
+            "changelog.rst",
+            "changelog.txt",
+            "changes.md",
+            "changes",
+            "history.md",
+            "history",
+            "news.md",
+            "news",
+            "releases.md",
+        ];
+        for it in arr {
+            let kind = it.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if kind != "file" {
+                continue;
+            }
+            let path = it.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let lower = path.to_ascii_lowercase();
+            if candidates.iter().any(|c| lower == *c) {
+                return Ok(Some(path.to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn get_file_content(
+        &self,
+        owner: &str,
+        name: &str,
+        path: &str,
+    ) -> Result<String> {
+        let route = format!("/repos/{owner}/{name}/contents/{path}");
+        let resp: Value = self.octo.get(&route, None::<&()>).await?;
+        let encoded = resp.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        let cleaned: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64_decode(&cleaned).unwrap_or_default();
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub async fn list_recent_commits(
+        &self,
+        owner: &str,
+        name: &str,
+        limit: i32,
+    ) -> Result<Vec<ReleaseEntry>> {
+        let query = r#"
+        query($owner: String!, $name: String!, $first: Int!) {
+            repository(owner: $owner, name: $name) {
+                defaultBranchRef {
+                    target {
+                        ... on Commit {
+                            history(first: $first) {
+                                nodes {
+                                    oid abbreviatedOid messageHeadline messageBody
+                                    committedDate
+                                    author { name user { login } }
+                                    url
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let body = json!({
+            "query": query,
+            "variables": { "owner": owner, "name": name, "first": limit }
+        });
+        let resp: Value = self.octo.graphql(&body).await?;
+        let nodes = resp
+            .pointer("/data/repository/defaultBranchRef/target/history/nodes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let full = format!("{}/{}", owner, name);
+        let mut out = Vec::new();
+        for n in nodes {
+            if let Some(e) = parse_commit_node(&n, &full) {
+                out.push(e);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn detect_release_source(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> Result<(crate::models::ReleaseSource, Option<String>)> {
+        let query = r#"
+        query($owner: String!, $name: String!) {
+            repository(owner: $owner, name: $name) {
+                releases(first: 1) { totalCount }
+                refs(refPrefix: "refs/tags/", first: 1) { totalCount }
+                object(expression: "HEAD:") {
+                    ... on Tree {
+                        entries { name type }
+                    }
+                }
+            }
+        }"#;
+        let body = json!({
+            "query": query,
+            "variables": { "owner": owner, "name": name }
+        });
+        let resp: Value = self.octo.graphql(&body).await?;
+        let release_count = resp
+            .pointer("/data/repository/releases/totalCount")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if release_count > 0 {
+            return Ok((crate::models::ReleaseSource::Releases, None));
+        }
+        let entries = resp
+            .pointer("/data/repository/object/entries")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let candidates = [
+            "changelog.md",
+            "changelog",
+            "changelog.rst",
+            "changelog.txt",
+            "changes.md",
+            "changes",
+            "history.md",
+            "history",
+            "news.md",
+            "news",
+            "releases.md",
+        ];
+        for e in &entries {
+            if e.get("type").and_then(|v| v.as_str()) != Some("blob") {
+                continue;
+            }
+            let n = e.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let lower = n.to_ascii_lowercase();
+            if candidates.iter().any(|c| lower == *c) {
+                return Ok((crate::models::ReleaseSource::Changelog, Some(n.to_string())));
+            }
+        }
+        let tag_count = resp
+            .pointer("/data/repository/refs/totalCount")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if tag_count > 0 {
+            return Ok((crate::models::ReleaseSource::Tags, None));
+        }
+        Ok((crate::models::ReleaseSource::None, None))
+    }
+
+    /// Batched feed fetch. Takes a list of (repo_id, node_id) and fetches the
+    /// most recent few releases for each. Returns a map of repo_id -> entries.
+    pub async fn fetch_feed_releases(
+        &self,
+        repos: &[(i64, String)],
+        per_repo: i32,
+    ) -> Result<std::collections::HashMap<i64, Vec<ReleaseEntry>>> {
+        let mut out: std::collections::HashMap<i64, Vec<ReleaseEntry>> =
+            std::collections::HashMap::new();
+        for chunk in repos.chunks(50) {
+            let ids: Vec<&str> = chunk.iter().map(|(_, n)| n.as_str()).collect();
+            let query = r#"
+            query($ids: [ID!]!, $first: Int!) {
+                nodes(ids: $ids) {
+                    __typename
+                    ... on Repository {
+                        databaseId
+                        nameWithOwner
+                        releases(first: $first, orderBy: {field: CREATED_AT, direction: DESC}) {
+                            nodes {
+                                id name tagName isDraft isPrerelease
+                                publishedAt createdAt description url
+                            }
+                        }
+                    }
+                }
+            }"#;
+            let body = json!({
+                "query": query,
+                "variables": { "ids": ids, "first": per_repo }
+            });
+            let resp: Value = self.octo.graphql(&body).await?;
+            let nodes = resp
+                .pointer("/data/nodes")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for n in nodes {
+                let repo_id = n
+                    .get("databaseId")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let full = n
+                    .get("nameWithOwner")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let release_nodes = n
+                    .pointer("/releases/nodes")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut entries = Vec::new();
+                for rn in release_nodes {
+                    if rn.get("isDraft").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        continue;
+                    }
+                    if let Some(e) = parse_release_node(&rn, repo_id, &full) {
+                        entries.push(e);
+                    }
+                }
+                out.insert(repo_id, entries);
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn list_issue_comments(
         &self,
         owner: &str,
@@ -706,6 +1024,7 @@ fn parse_dt(v: &Value) -> Option<DateTime<Utc>> {
 
 fn parse_repo_node(n: &Value, viewer: &str, starred: bool) -> Option<Repo> {
     let id = n.get("databaseId")?.as_i64()?;
+    let node_id = n.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
     let name = n.get("name")?.as_str()?.to_string();
     let owner = n.pointer("/owner/login")?.as_str()?.to_string();
     let section = if starred {
@@ -748,6 +1067,10 @@ fn parse_repo_node(n: &Value, viewer: &str, starred: bool) -> Option<Repo> {
         open_pr_count,
         open_issue_count,
         score,
+        node_id,
+        release_source: crate::models::ReleaseSource::Unknown,
+        release_source_path: None,
+        releases_fetched_at: None,
     })
 }
 
@@ -881,4 +1204,155 @@ fn parse_issue_node(n: &Value, repo_full: &str) -> Option<Issue> {
 #[allow(dead_code)]
 fn unused_error_path() -> Error {
     Error::Other("unused".into())
+}
+
+fn parse_release_node(n: &Value, repo_id: i64, repo_full: &str) -> Option<ReleaseEntry> {
+    let external_id = n.get("id").and_then(|v| v.as_str())?.to_string();
+    let title = n.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let tag = n
+        .get("tagName")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let body = n
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let published_at = n
+        .get("publishedAt")
+        .and_then(parse_dt)
+        .or_else(|| n.get("createdAt").and_then(parse_dt));
+    let url = n
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let is_pre = n
+        .get("isPrerelease")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Some(ReleaseEntry {
+        repo_id,
+        repo_full_name: repo_full.to_string(),
+        kind: ReleaseKind::GhRelease,
+        version: tag,
+        title,
+        body,
+        published_at,
+        url,
+        external_id,
+        is_prerelease: is_pre,
+    })
+}
+
+fn parse_tag_node(n: &Value, repo_full: &str) -> Option<ReleaseEntry> {
+    let tag_name = n.get("name")?.as_str()?.to_string();
+    // target may be a Tag (annotated) or directly a Commit
+    let dt = n
+        .pointer("/target/tagger/date")
+        .and_then(parse_dt)
+        .or_else(|| n.pointer("/target/target/committedDate").and_then(parse_dt))
+        .or_else(|| n.pointer("/target/committedDate").and_then(parse_dt));
+    let oid = n
+        .pointer("/target/target/oid")
+        .and_then(|v| v.as_str())
+        .or_else(|| n.pointer("/target/oid").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let url = format!("https://github.com/{}/releases/tag/{}", repo_full, tag_name);
+    Some(ReleaseEntry {
+        repo_id: 0,
+        repo_full_name: repo_full.to_string(),
+        kind: ReleaseKind::GitTag,
+        version: Some(tag_name.clone()),
+        title: Some(tag_name.clone()),
+        body: String::new(),
+        published_at: dt,
+        url,
+        external_id: if oid.is_empty() { tag_name } else { oid },
+        is_prerelease: false,
+    })
+}
+
+fn parse_commit_node(n: &Value, repo_full: &str) -> Option<ReleaseEntry> {
+    let oid = n.get("oid")?.as_str()?.to_string();
+    let abbrev = n
+        .get("abbreviatedOid")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let headline = n
+        .get("messageHeadline")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let body = n
+        .get("messageBody")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let dt = n.get("committedDate").and_then(parse_dt);
+    let url = n
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://github.com/{}/commit/{}", repo_full, oid));
+    Some(ReleaseEntry {
+        repo_id: 0,
+        repo_full_name: repo_full.to_string(),
+        kind: ReleaseKind::Commit,
+        version: Some(abbrev),
+        title: Some(headline),
+        body,
+        published_at: dt,
+        url,
+        external_id: oid,
+        is_prerelease: false,
+    })
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    const TBL: &[u8; 256] = &{
+        let mut t = [0xFFu8; 256];
+        let mut i = 0u8;
+        while i < 26 {
+            t[(b'A' + i) as usize] = i;
+            t[(b'a' + i) as usize] = 26 + i;
+            i += 1;
+        }
+        let mut j = 0u8;
+        while j < 10 {
+            t[(b'0' + j) as usize] = 52 + j;
+            j += 1;
+        }
+        t[b'+' as usize] = 62;
+        t[b'/' as usize] = 63;
+        t[b'=' as usize] = 0;
+        t
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let a = TBL[bytes[i] as usize];
+        let b = TBL[bytes[i + 1] as usize];
+        let c = TBL[bytes[i + 2] as usize];
+        let d = TBL[bytes[i + 3] as usize];
+        if a == 0xFF || b == 0xFF || c == 0xFF || d == 0xFF {
+            return None;
+        }
+        let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+        out.push(((n >> 16) & 0xFF) as u8);
+        if bytes[i + 2] != b'=' {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if bytes[i + 3] != b'=' {
+            out.push((n & 0xFF) as u8);
+        }
+        i += 4;
+    }
+    Some(out)
 }

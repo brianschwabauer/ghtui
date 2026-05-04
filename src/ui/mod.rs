@@ -44,7 +44,9 @@ pub fn render(f: &mut Frame, app: &App) {
 
     let narrow = main.width < 135;
     let left_width = if narrow { 28 } else { 32 };
-    let readme_full = app.tab().view == RepoView::Readme && !app.tab().is_all_view();
+    let readme_full = app.tab().view == RepoView::Readme
+        && !app.tab().is_all_view()
+        && !app.tab().is_feed_view();
     let show_preview = !narrow && !readme_full;
     let columns = if show_preview {
         Layout::default()
@@ -81,6 +83,8 @@ pub fn render(f: &mut Frame, app: &App) {
                 pr_detail::render_pr(f, app, inner, pr, &d.comments, d.comments_loaded);
             } else if let Some(is) = &d.issue {
                 pr_detail::render_issue(f, app, inner, is, &d.comments, d.comments_loaded);
+            } else if let Some(r) = &d.release {
+                pr_detail::render_release(f, app, inner, r);
             }
         }
     } else if show_preview {

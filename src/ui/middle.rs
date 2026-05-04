@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wra
 use ratatui::Frame;
 
 use crate::app::{App, PageState, Pane, RepoView};
-use crate::models::{CiState, Issue, PullRequest, ReviewState};
+use crate::models::{CiState, Issue, PullRequest, ReleaseEntry, ReleaseKind, ReviewState};
 use crate::theme::MOCHA;
 use crate::ui::markdown;
 
@@ -21,6 +21,11 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
+    if app.tab().is_feed_view() {
+        let loaded = app.tab().feed_loaded;
+        render_feed_list(f, app, inner, loaded);
+        return;
+    }
     if app.tab().is_all_view() {
         let loaded = app.tab().all_prs_loaded;
         render_pr_list(f, app, inner, &app.tab().all_prs, app.tab().pr_idx, true, loaded);
@@ -42,6 +47,10 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
             let loaded = app.tab().issues_loaded.contains(&repo_id);
             render_issue_list(f, app, inner, loaded);
         }
+        RepoView::Releases => {
+            let loaded = app.tab().releases_loaded.contains(&repo_id);
+            render_release_list(f, app, inner, loaded);
+        }
         RepoView::Readme => {
             let loaded = app.tab().readme_loaded.contains(&repo_id);
             render_readme(f, app, inner, loaded);
@@ -50,12 +59,16 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn title_for(app: &App) -> String {
+    if app.tab().is_feed_view() {
+        return " ↯ Feed — Releases ".into();
+    }
     if app.tab().is_all_view() {
-        return " ✦ All Pull Requests ".into();
+        return " ✦ All PRs ".into();
     }
     let view = match app.tab().view {
         RepoView::Prs => "Pull Requests",
         RepoView::Issues => "Issues",
+        RepoView::Releases => "Releases",
         RepoView::Readme => "README",
     };
     if let Some(r) = app.tab().current_repo() {
@@ -325,6 +338,123 @@ fn truncate(s: &str, max: usize) -> String {
     }
     let cut: String = s.chars().take(max - 1).collect();
     format!("{}…", cut)
+}
+
+fn render_release_list(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
+    let entries = &app.tab().releases;
+    if entries.is_empty() {
+        let msg = if loaded {
+            let source = app
+                .tab()
+                .current_repo()
+                .map(|r| r.release_source)
+                .unwrap_or(crate::models::ReleaseSource::Unknown);
+            match source {
+                crate::models::ReleaseSource::None => "no releases, tags, or changelog",
+                _ => "no releases yet",
+            }
+        } else {
+            "Loading releases…"
+        };
+        f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), area);
+        return;
+    }
+    let idx = app.tab().release_idx.min(entries.len() - 1);
+    let items: Vec<ListItem> = entries.iter().map(|e| release_item(e, false)).collect();
+    let mut state = ListState::default();
+    state.select(Some(idx));
+    let list = List::new(items)
+        .highlight_style(MOCHA.selected())
+        .highlight_symbol(if app.tab().pane == Pane::Middle { "▎ " } else { "  " });
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn render_feed_list(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
+    let entries = &app.tab().feed;
+    if entries.is_empty() {
+        let msg = if loaded {
+            "no recent activity across your repos"
+        } else {
+            "Loading feed…"
+        };
+        f.render_widget(Paragraph::new(Text::from(msg).style(MOCHA.dim())), area);
+        return;
+    }
+    let idx = app.tab().feed_idx.min(entries.len() - 1);
+    let items: Vec<ListItem> = entries.iter().map(|e| release_item(e, true)).collect();
+    let mut state = ListState::default();
+    state.select(Some(idx));
+    let list = List::new(items)
+        .highlight_style(MOCHA.selected())
+        .highlight_symbol(if app.tab().pane == Pane::Middle { "▎ " } else { "  " });
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn release_item(e: &ReleaseEntry, show_repo: bool) -> ListItem<'static> {
+    let mut top: Vec<Span> = Vec::new();
+    if show_repo {
+        top.push(Span::styled(
+            e.repo_full_name.clone(),
+            Style::default().fg(MOCHA.lavender),
+        ));
+        top.push(Span::raw("  "));
+    }
+
+    // Commits show "abbrev — headline"; everything else shows the version
+    // (release tag) as the primary label.
+    if matches!(e.kind, ReleaseKind::Commit) {
+        if let Some(v) = &e.version {
+            top.push(Span::styled(
+                v.clone(),
+                Style::default().fg(MOCHA.peach),
+            ));
+            top.push(Span::raw("  "));
+        }
+        let headline = e
+            .title
+            .clone()
+            .unwrap_or_else(|| "(no message)".into());
+        top.push(Span::styled(
+            truncate(&headline, 70),
+            Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        let label = e
+            .version
+            .clone()
+            .or_else(|| e.title.clone())
+            .unwrap_or_else(|| "—".into());
+        top.push(Span::styled(
+            truncate(&label, 40),
+            Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD),
+        ));
+        if e.is_prerelease {
+            top.push(Span::raw(" "));
+            top.push(Span::styled("[pre]", Style::default().fg(MOCHA.peach)));
+        }
+        if let (Some(v), Some(t)) = (&e.version, &e.title) {
+            if t != v && !t.contains(v.as_str()) {
+                top.push(Span::raw("  "));
+                top.push(Span::styled(
+                    truncate(t, 50),
+                    Style::default().fg(MOCHA.subtext0),
+                ));
+            }
+        }
+    }
+
+    let kind_label = match e.kind {
+        ReleaseKind::GhRelease => "release",
+        ReleaseKind::GitTag => "tag",
+        ReleaseKind::Changelog => "changelog",
+        ReleaseKind::Commit => "commit",
+    };
+    let meta = vec![
+        Span::styled(relative_time(e.published_at), MOCHA.dim()),
+        Span::raw("  "),
+        Span::styled(kind_label, Style::default().fg(MOCHA.overlay1)),
+    ];
+    ListItem::new(vec![Line::from(top), Line::from(meta)])
 }
 
 pub fn relative_time(d: Option<DateTime<Utc>>) -> String {

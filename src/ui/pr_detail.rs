@@ -5,7 +5,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::App;
-use crate::models::{Comment, Issue, PullRequest};
+use crate::models::{Comment, Issue, PullRequest, ReleaseEntry, ReleaseKind};
 use crate::theme::MOCHA;
 use crate::ui::markdown;
 
@@ -223,4 +223,75 @@ fn wrapped_row_count(lines: &[Line], width: u16) -> u16 {
 
 pub fn render_markdown_to_string(md: &str, _width: usize) -> String {
     md.to_string()
+}
+
+pub fn render_release(f: &mut Frame, app: &App, area: Rect, e: &ReleaseEntry) {
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        e.repo_full_name.clone(),
+        Style::default().fg(MOCHA.lavender),
+    )));
+    let label = e
+        .title
+        .clone()
+        .or_else(|| e.version.clone())
+        .unwrap_or_else(|| "—".into());
+    lines.push(Line::from(Span::styled(
+        label,
+        Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD),
+    )));
+    let mut meta: Vec<Span> = Vec::new();
+    if let Some(v) = &e.version {
+        if e.title.as_deref() != Some(v.as_str()) {
+            meta.push(Span::styled(v.clone(), MOCHA.muted()));
+            meta.push(Span::raw("  •  "));
+        }
+    }
+    let kind_label = match e.kind {
+        ReleaseKind::GhRelease => "release",
+        ReleaseKind::GitTag => "tag",
+        ReleaseKind::Changelog => "changelog",
+        ReleaseKind::Commit => "commit",
+    };
+    meta.push(Span::styled(kind_label, Style::default().fg(MOCHA.overlay1)));
+    meta.push(Span::raw("  •  "));
+    meta.push(Span::styled(
+        crate::ui::middle::relative_time(e.published_at),
+        MOCHA.dim(),
+    ));
+    if e.is_prerelease {
+        meta.push(Span::raw("  •  "));
+        meta.push(Span::styled("pre-release", Style::default().fg(MOCHA.peach)));
+    }
+    lines.push(Line::from(meta));
+    if !e.url.is_empty() {
+        lines.push(Line::from(Span::styled(e.url.clone(), MOCHA.dim())));
+    }
+    lines.push(Line::from(""));
+
+    if e.body.trim().is_empty() {
+        lines.push(Line::from(Span::styled(
+            match e.kind {
+                ReleaseKind::GitTag => "(tag has no notes)",
+                _ => "(no description)",
+            },
+            MOCHA.dim(),
+        )));
+    } else {
+        lines.extend(markdown::render(&e.body));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "[o] open   [y] yank   [j k] scroll   [q Esc h] back",
+        MOCHA.dim(),
+    )));
+
+    let (scroll, max) = clamp_scroll(app.tab().detail_scroll, &lines, area.width, area.height);
+    app.tab().detail_max_scroll.set(max);
+    let p = Paragraph::new(lines)
+        .style(Style::default().fg(MOCHA.text).bg(MOCHA.mantle))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0));
+    f.render_widget(p, area);
 }

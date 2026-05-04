@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::error::Result;
 use crate::filter::{parse_token, FilterState, Pill};
 use crate::github::{Github, MergeMethod, ReviewEvent};
-use crate::models::{Comment, Issue, PullRequest, Repo, SyncStatus};
+use crate::models::{Comment, Issue, PullRequest, ReleaseEntry, Repo, SyncStatus};
 use crate::sync::{SyncEvent, SyncRequest};
 use crate::ui::new_issue::NewIssueState;
 use crate::ui::new_pr::NewPrState;
@@ -29,6 +29,7 @@ pub enum Pane {
 pub enum RepoView {
     Prs,
     Issues,
+    Releases,
     Readme,
 }
 
@@ -36,6 +37,7 @@ pub enum RepoView {
 pub enum DetailKind {
     Pr,
     Issue,
+    Release,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +45,7 @@ pub struct Detail {
     pub kind: DetailKind,
     pub pr: Option<PullRequest>,
     pub issue: Option<Issue>,
+    pub release: Option<ReleaseEntry>,
     pub comments: Vec<Comment>,
     pub comments_loaded: bool,
 }
@@ -158,6 +161,7 @@ pub struct PageState {
 pub struct Tab {
     pub repos: Vec<Repo>,
     pub repo_idx: usize,
+    pub feed_view: bool,
     pub pane: Pane,
     pub view: RepoView,
     pub prs: Vec<PullRequest>,
@@ -171,11 +175,17 @@ pub struct Tab {
     pub detail_max_scroll: std::cell::Cell<u16>,
     pub readme_max_scroll: std::cell::Cell<u16>,
     pub all_prs: Vec<PullRequest>,
+    pub releases: Vec<ReleaseEntry>,
+    pub release_idx: usize,
+    pub feed: Vec<ReleaseEntry>,
+    pub feed_idx: usize,
+    pub feed_loaded: bool,
     pub repos_loaded: bool,
     pub all_prs_loaded: bool,
     pub prs_loaded: HashSet<i64>,
     pub issues_loaded: HashSet<i64>,
     pub readme_loaded: HashSet<i64>,
+    pub releases_loaded: HashSet<i64>,
     pub pr_selection: HashMap<Option<i64>, i64>,
     pub issue_selection: HashMap<i64, i64>,
     pub pr_pages: HashMap<Option<i64>, PageState>,
@@ -191,6 +201,7 @@ impl Tab {
         Self {
             repos: Vec::new(),
             repo_idx: 0,
+            feed_view: false,
             pane: Pane::Repos,
             view: RepoView::Prs,
             prs: Vec::new(),
@@ -204,11 +215,17 @@ impl Tab {
             detail_max_scroll: std::cell::Cell::new(0),
             readme_max_scroll: std::cell::Cell::new(0),
             all_prs: Vec::new(),
+            releases: Vec::new(),
+            release_idx: 0,
+            feed: Vec::new(),
+            feed_idx: 0,
+            feed_loaded: false,
             repos_loaded: false,
             all_prs_loaded: false,
             prs_loaded: HashSet::new(),
             issues_loaded: HashSet::new(),
             readme_loaded: HashSet::new(),
+            releases_loaded: HashSet::new(),
             pr_selection: HashMap::new(),
             issue_selection: HashMap::new(),
             pr_pages: HashMap::new(),
@@ -221,14 +238,18 @@ impl Tab {
     }
 
     pub fn current_repo(&self) -> Option<&Repo> {
-        if self.repo_idx == 0 {
+        if self.feed_view || self.repo_idx == 0 {
             return None;
         }
         self.repos.get(self.repo_idx - 1)
     }
 
     pub fn is_all_view(&self) -> bool {
-        self.repo_idx == 0
+        !self.feed_view && self.repo_idx == 0
+    }
+
+    pub fn is_feed_view(&self) -> bool {
+        self.feed_view
     }
 
     pub fn current_pr(&self) -> Option<&PullRequest> {
@@ -238,6 +259,14 @@ impl Tab {
 
     pub fn current_issue(&self) -> Option<&Issue> {
         self.issues.get(self.issue_idx)
+    }
+
+    pub fn current_release(&self) -> Option<&ReleaseEntry> {
+        if self.is_feed_view() {
+            self.feed.get(self.feed_idx)
+        } else {
+            self.releases.get(self.release_idx)
+        }
     }
 }
 
@@ -277,6 +306,56 @@ fn replace_all_prs_preserving_selection(tab: &mut Tab, new_prs: Vec<PullRequest>
         if tab.pr_idx >= tab.all_prs.len() {
             tab.pr_idx = tab.all_prs.len() - 1;
         }
+    }
+}
+
+fn replace_releases_preserving_selection(tab: &mut Tab, new_entries: Vec<ReleaseEntry>) {
+    let prev_id = tab
+        .releases
+        .get(tab.release_idx)
+        .map(|e| (e.kind, e.external_id.clone()));
+    tab.releases = new_entries;
+    if tab.releases.is_empty() {
+        tab.release_idx = 0;
+        return;
+    }
+    if let Some((kind, ext)) = prev_id {
+        if let Some(i) = tab
+            .releases
+            .iter()
+            .position(|e| e.kind == kind && e.external_id == ext)
+        {
+            tab.release_idx = i;
+            return;
+        }
+    }
+    if tab.release_idx >= tab.releases.len() {
+        tab.release_idx = tab.releases.len() - 1;
+    }
+}
+
+fn replace_feed_preserving_selection(tab: &mut Tab, new_entries: Vec<ReleaseEntry>) {
+    let prev_id = tab
+        .feed
+        .get(tab.feed_idx)
+        .map(|e| (e.repo_id, e.kind, e.external_id.clone()));
+    tab.feed = new_entries;
+    if tab.feed.is_empty() {
+        tab.feed_idx = 0;
+        return;
+    }
+    if let Some((rid, kind, ext)) = prev_id {
+        if let Some(i) = tab
+            .feed
+            .iter()
+            .position(|e| e.repo_id == rid && e.kind == kind && e.external_id == ext)
+        {
+            tab.feed_idx = i;
+            return;
+        }
+    }
+    if tab.feed_idx >= tab.feed.len() {
+        tab.feed_idx = tab.feed.len() - 1;
     }
 }
 
@@ -386,6 +465,8 @@ pub struct App {
     pub show_closed: bool,
     pub diff_view: Option<DiffView>,
     pub needs_full_redraw: bool,
+    pub feed_seen_at: Option<DateTime<Utc>>,
+    pub feed_unread_count: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,14 +539,24 @@ impl App {
         let mut tab = Tab::new();
         let repos = cache.list_repos().await?;
         let all_prs = cache.list_all_open_prs().await?;
+        let feed = cache.list_feed(200).await?;
         if !repos.is_empty() {
             tab.repos_loaded = true;
         }
         if !all_prs.is_empty() {
             tab.all_prs_loaded = true;
         }
+        if !feed.is_empty() {
+            tab.feed_loaded = true;
+        }
         tab.repos = repos;
         tab.all_prs = all_prs;
+        tab.feed = feed;
+        let feed_seen_at = cache
+            .get_kv("feed_seen_at")
+            .await?
+            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|d| d.with_timezone(&Utc)));
+        let feed_unread_count = cache.count_feed_unread(feed_seen_at).await?;
         Ok(App {
             cache,
             gh,
@@ -497,6 +588,8 @@ impl App {
             show_closed: false,
             diff_view: None,
             needs_full_redraw: false,
+            feed_seen_at,
+            feed_unread_count,
         })
     }
 
@@ -639,6 +732,31 @@ impl App {
                     self.snap_pr_to_visible();
                 }
             }
+            SyncEvent::ReleasesUpdated { repo_id } => {
+                let entries = self.cache.list_releases(repo_id).await?;
+                let matches = self.tab().current_repo().map(|r| r.id == repo_id).unwrap_or(false);
+                for tab in self.tabs.iter_mut() {
+                    tab.releases_loaded.insert(repo_id);
+                }
+                if matches && self.tab().view == RepoView::Releases {
+                    replace_releases_preserving_selection(self.tab_mut(), entries);
+                }
+            }
+            SyncEvent::FeedUpdated => {
+                let feed = self.cache.list_feed(200).await?;
+                for tab in self.tabs.iter_mut() {
+                    tab.feed_loaded = true;
+                }
+                if self.tab().is_feed_view() {
+                    replace_feed_preserving_selection(self.tab_mut(), feed);
+                    // The user is actively looking — keep the badge zero
+                    // while they're in this view; it'll reset on each new
+                    // feed load.
+                    self.mark_feed_seen().await;
+                } else {
+                    self.refresh_feed_unread().await;
+                }
+            }
             SyncEvent::Error(msg) => {
                 self.last_error = Some(msg);
             }
@@ -665,6 +783,15 @@ impl App {
     }
 
     pub async fn refresh_current_view(&mut self) -> Result<()> {
+        if self.tab().is_feed_view() {
+            let feed = self.cache.list_feed(200).await?;
+            let tab = self.tab_mut();
+            if !feed.is_empty() {
+                tab.feed_loaded = true;
+            }
+            replace_feed_preserving_selection(tab, feed);
+            return Ok(());
+        }
         if self.tab().is_all_view() {
             let prs = self.cache.list_all_open_prs().await?;
             {
@@ -701,6 +828,14 @@ impl App {
                     replace_issues_preserving_selection(tab, issues);
                 }
                 self.snap_issue_to_visible();
+            }
+            RepoView::Releases => {
+                let entries = self.cache.list_releases(repo.id).await?;
+                let tab = self.tab_mut();
+                if !entries.is_empty() {
+                    tab.releases_loaded.insert(repo.id);
+                }
+                replace_releases_preserving_selection(tab, entries);
             }
             RepoView::Readme => {
                 let readme = self.cache.get_readme(repo.id).await?;
@@ -885,12 +1020,16 @@ impl App {
                     .send(SyncRequest::LoadMoreIssues { repo_id: repo.id, query, cursor })
                     .await;
             }
-            RepoView::Readme => {}
+            RepoView::Releases | RepoView::Readme => {}
         }
         Ok(())
     }
 
     pub async fn request_view_data(&mut self) -> Result<()> {
+        if self.tab().is_feed_view() {
+            let _ = self.sync_tx.send(SyncRequest::RefreshFeed).await;
+            return Ok(());
+        }
         if self.tab().is_all_view() {
             self.ensure_filter_seeded(RepoView::Prs);
             let query = self.build_search_query(RepoView::Prs, None);
@@ -914,6 +1053,17 @@ impl App {
                 let _ = self
                     .sync_tx
                     .send(SyncRequest::RefreshIssues { repo_id: repo.id, query })
+                    .await;
+            }
+            RepoView::Releases => {
+                let _ = self
+                    .sync_tx
+                    .send(SyncRequest::RefreshReleases {
+                        repo_id: repo.id,
+                        owner: repo.owner.clone(),
+                        name: repo.name.clone(),
+                        allow_commits: true,
+                    })
                     .await;
             }
             RepoView::Readme => {
@@ -1003,7 +1153,7 @@ impl App {
                     }
                 }
             }
-            RepoView::Readme => {}
+            RepoView::Releases | RepoView::Readme => {}
         }
     }
 
@@ -1177,10 +1327,15 @@ impl App {
                     tab.all_prs.clear();
                     tab.prs.clear();
                     tab.issues.clear();
+                    tab.releases.clear();
+                    tab.feed.clear();
                     tab.pr_pages.clear();
                     tab.issue_pages.clear();
                 }
                 let _ = self.sync_tx.send(SyncRequest::RefreshRepos).await;
+                if self.tab().is_feed_view() {
+                    let _ = self.sync_tx.send(SyncRequest::RefreshFeed).await;
+                }
                 self.request_view_data().await?;
                 self.flash("refreshing");
             }
@@ -1199,6 +1354,11 @@ impl App {
             }
             (KeyCode::Char('i'), _) => {
                 self.tab_mut().view = RepoView::Issues;
+                self.refresh_current_view().await?;
+                self.request_view_data().await?;
+            }
+            (KeyCode::Char('v'), _) => {
+                self.tab_mut().view = RepoView::Releases;
                 self.refresh_current_view().await?;
                 self.request_view_data().await?;
             }
@@ -1292,7 +1452,7 @@ impl App {
             (KeyCode::Char('n'), _) => match self.tab().view {
                 RepoView::Prs => self.start_new_pr().await?,
                 RepoView::Issues => self.start_new_issue().await?,
-                RepoView::Readme => {}
+                RepoView::Releases | RepoView::Readme => {}
             },
             _ => {}
         }
@@ -1587,7 +1747,8 @@ impl App {
     pub fn cycle_view(&mut self) {
         let v = match self.tab().view {
             RepoView::Prs => RepoView::Issues,
-            RepoView::Issues => RepoView::Readme,
+            RepoView::Issues => RepoView::Releases,
+            RepoView::Releases => RepoView::Readme,
             RepoView::Readme => RepoView::Prs,
         };
         self.tab_mut().view = v;
@@ -1694,15 +1855,21 @@ impl App {
         if self.tab().pane != Pane::Middle {
             return None;
         }
+        if self.tab().is_feed_view() {
+            return None;
+        }
         match self.tab().view {
             RepoView::Prs => self.current_pr_filter(),
             RepoView::Issues => self.current_issue_filter(),
-            RepoView::Readme => None,
+            RepoView::Releases | RepoView::Readme => None,
         }
     }
 
     pub fn current_filter_mut(&mut self) -> Option<&mut FilterState> {
         if self.tab().pane != Pane::Middle {
+            return None;
+        }
+        if self.tab().is_feed_view() {
             return None;
         }
         match self.tab().view {
@@ -1714,7 +1881,7 @@ impl App {
                 let repo_id = self.tab().current_repo().map(|r| r.id)?;
                 Some(self.tab_mut().issue_filter.entry(repo_id).or_default())
             }
-            RepoView::Readme => None,
+            RepoView::Releases | RepoView::Readme => None,
         }
     }
 
@@ -1828,21 +1995,36 @@ impl App {
 
     fn nav_repo(&mut self, delta: isize, page: bool) {
         let filtered = self.filtered_repo_indices();
-        let display_len = filtered.len() + 1;
-        if display_len == 0 {
-            return;
-        }
+        // Display rows: All (0), Feed (1), filtered repos (2..)
+        let display_len = filtered.len() + 2;
         let cur_pos = self.repo_display_position(&filtered);
         let new_pos = step_pos(cur_pos, display_len, delta, page);
-        self.tab_mut().repo_idx = if new_pos == 0 { 0 } else { filtered[new_pos - 1] + 1 };
+        let tab = self.tab_mut();
+        match new_pos {
+            0 => {
+                tab.feed_view = false;
+                tab.repo_idx = 0;
+            }
+            1 => {
+                tab.feed_view = true;
+                tab.repo_idx = 0;
+            }
+            n => {
+                tab.feed_view = false;
+                tab.repo_idx = filtered[n - 2] + 1;
+            }
+        }
     }
 
     fn repo_display_position(&self, filtered: &[usize]) -> usize {
+        if self.tab().is_feed_view() {
+            return 1;
+        }
         if self.tab().repo_idx == 0 {
             return 0;
         }
         let target = self.tab().repo_idx - 1;
-        filtered.iter().position(|&i| i == target).map(|p| p + 1).unwrap_or(0)
+        filtered.iter().position(|&i| i == target).map(|p| p + 2).unwrap_or(0)
     }
 
     fn nav_pr(&mut self, delta: isize, page: bool) {
@@ -1892,45 +2074,80 @@ impl App {
                 self.snap_issue_to_visible();
                 self.schedule_prefetch().await;
             }
-            Pane::Middle => match self.tab().view {
-                RepoView::Prs => self.nav_pr(delta, page),
-                RepoView::Issues => self.nav_issue(delta, page),
-                RepoView::Readme => {
-                    let step = if page { (PAGE_JUMP as i32) * delta as i32 } else { delta as i32 };
-                    let max = self.tab().readme_max_scroll.get() as i32;
-                    let s = (self.tab().readme_scroll as i32 + step).clamp(0, max);
-                    self.tab_mut().readme_scroll = s as u16;
+            Pane::Middle => {
+                if self.tab().is_feed_view() {
+                    self.nav_feed(delta, page);
+                    return Ok(());
                 }
-            },
+                match self.tab().view {
+                    RepoView::Prs => self.nav_pr(delta, page),
+                    RepoView::Issues => self.nav_issue(delta, page),
+                    RepoView::Releases => self.nav_release(delta, page),
+                    RepoView::Readme => {
+                        let step = if page { (PAGE_JUMP as i32) * delta as i32 } else { delta as i32 };
+                        let max = self.tab().readme_max_scroll.get() as i32;
+                        let s = (self.tab().readme_scroll as i32 + step).clamp(0, max);
+                        self.tab_mut().readme_scroll = s as u16;
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    fn nav_release(&mut self, delta: isize, page: bool) {
+        let len = self.tab().releases.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.tab().release_idx;
+        let new = step_pos(cur, len, delta, page);
+        self.tab_mut().release_idx = new;
+    }
+
+    fn nav_feed(&mut self, delta: isize, page: bool) {
+        let len = self.tab().feed.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.tab().feed_idx;
+        let new = step_pos(cur, len, delta, page);
+        self.tab_mut().feed_idx = new;
     }
 
     async fn move_top(&mut self) -> Result<()> {
         match self.tab().pane {
             Pane::Repos => {
                 self.save_repo_selections();
+                self.tab_mut().feed_view = false;
                 self.tab_mut().repo_idx = 0;
                 self.refresh_current_view().await?;
                 self.restore_repo_selections();
                 self.snap_pr_to_visible();
                 self.snap_issue_to_visible();
             }
-            Pane::Middle => match self.tab().view {
-                RepoView::Prs => {
-                    let f = self.filtered_pr_indices();
-                    if let Some(&i) = f.first() {
-                        self.tab_mut().pr_idx = i;
-                    }
+            Pane::Middle => {
+                if self.tab().is_feed_view() {
+                    self.tab_mut().feed_idx = 0;
+                    return Ok(());
                 }
-                RepoView::Issues => {
-                    let f = self.filtered_issue_indices();
-                    if let Some(&i) = f.first() {
-                        self.tab_mut().issue_idx = i;
+                match self.tab().view {
+                    RepoView::Prs => {
+                        let f = self.filtered_pr_indices();
+                        if let Some(&i) = f.first() {
+                            self.tab_mut().pr_idx = i;
+                        }
                     }
+                    RepoView::Issues => {
+                        let f = self.filtered_issue_indices();
+                        if let Some(&i) = f.first() {
+                            self.tab_mut().issue_idx = i;
+                        }
+                    }
+                    RepoView::Releases => self.tab_mut().release_idx = 0,
+                    RepoView::Readme => self.tab_mut().readme_scroll = 0,
                 }
-                RepoView::Readme => self.tab_mut().readme_scroll = 0,
-            },
+            }
         }
         Ok(())
     }
@@ -1940,29 +2157,42 @@ impl App {
             Pane::Repos => {
                 self.save_repo_selections();
                 let f = self.filtered_repo_indices();
-                self.tab_mut().repo_idx = f.last().map(|&i| i + 1).unwrap_or(0);
+                let tab = self.tab_mut();
+                tab.feed_view = false;
+                tab.repo_idx = f.last().map(|&i| i + 1).unwrap_or(0);
                 self.refresh_current_view().await?;
                 self.restore_repo_selections();
                 self.snap_pr_to_visible();
                 self.snap_issue_to_visible();
             }
-            Pane::Middle => match self.tab().view {
-                RepoView::Prs => {
-                    let f = self.filtered_pr_indices();
-                    if let Some(&i) = f.last() {
-                        self.tab_mut().pr_idx = i;
+            Pane::Middle => {
+                if self.tab().is_feed_view() {
+                    let last = self.tab().feed.len().saturating_sub(1);
+                    self.tab_mut().feed_idx = last;
+                    return Ok(());
+                }
+                match self.tab().view {
+                    RepoView::Prs => {
+                        let f = self.filtered_pr_indices();
+                        if let Some(&i) = f.last() {
+                            self.tab_mut().pr_idx = i;
+                        }
+                    }
+                    RepoView::Issues => {
+                        let f = self.filtered_issue_indices();
+                        if let Some(&i) = f.last() {
+                            self.tab_mut().issue_idx = i;
+                        }
+                    }
+                    RepoView::Releases => {
+                        let last = self.tab().releases.len().saturating_sub(1);
+                        self.tab_mut().release_idx = last;
+                    }
+                    RepoView::Readme => {
+                        self.tab_mut().readme_scroll = self.tab().readme_max_scroll.get();
                     }
                 }
-                RepoView::Issues => {
-                    let f = self.filtered_issue_indices();
-                    if let Some(&i) = f.last() {
-                        self.tab_mut().issue_idx = i;
-                    }
-                }
-                RepoView::Readme => {
-                    self.tab_mut().readme_scroll = self.tab().readme_max_scroll.get();
-                }
-            },
+            }
         }
         Ok(())
     }
@@ -1979,31 +2209,77 @@ impl App {
                 self.tab_mut().pane = Pane::Middle;
                 self.refresh_current_view().await?;
                 self.request_view_data().await?;
+                if self.tab().is_feed_view() {
+                    self.mark_feed_seen().await;
+                }
             }
-            Pane::Middle => match self.tab().view {
-                RepoView::Prs => {
-                    if let Some(pr) = self.current_visible_pr().cloned() {
-                        self.open_pr_detail(pr).await;
+            Pane::Middle => {
+                if self.tab().is_feed_view() {
+                    if let Some(e) = self.tab().feed.get(self.tab().feed_idx).cloned() {
+                        self.open_release_detail(e);
                     }
+                    return Ok(());
                 }
-                RepoView::Issues => {
-                    if let Some(issue) = self.current_visible_issue().cloned() {
-                        self.tab_mut().detail = Some(Detail {
-                            kind: DetailKind::Issue,
-                            pr: None,
-                            issue: Some(issue),
-                            comments: Vec::new(),
-                            comments_loaded: false,
-                        });
-                        self.tab_mut().detail_scroll = 0;
-                        self.tab().detail_max_scroll.set(0);
-                        self.fetch_detail_comments().await;
+                match self.tab().view {
+                    RepoView::Prs => {
+                        if let Some(pr) = self.current_visible_pr().cloned() {
+                            self.open_pr_detail(pr).await;
+                        }
                     }
+                    RepoView::Issues => {
+                        if let Some(issue) = self.current_visible_issue().cloned() {
+                            self.tab_mut().detail = Some(Detail {
+                                kind: DetailKind::Issue,
+                                pr: None,
+                                issue: Some(issue),
+                                release: None,
+                                comments: Vec::new(),
+                                comments_loaded: false,
+                            });
+                            self.tab_mut().detail_scroll = 0;
+                            self.tab().detail_max_scroll.set(0);
+                            self.fetch_detail_comments().await;
+                        }
+                    }
+                    RepoView::Releases => {
+                        if let Some(e) = self.tab().current_release().cloned() {
+                            self.open_release_detail(e);
+                        }
+                    }
+                    RepoView::Readme => {}
                 }
-                RepoView::Readme => {}
-            },
+            }
         }
         Ok(())
+    }
+
+    fn open_release_detail(&mut self, e: ReleaseEntry) {
+        self.tab_mut().detail = Some(Detail {
+            kind: DetailKind::Release,
+            pr: None,
+            issue: None,
+            release: Some(e),
+            comments: Vec::new(),
+            comments_loaded: true,
+        });
+        self.tab_mut().detail_scroll = 0;
+        self.tab().detail_max_scroll.set(0);
+    }
+
+    async fn mark_feed_seen(&mut self) {
+        let now = Utc::now();
+        let _ = self
+            .cache
+            .set_kv("feed_seen_at", &now.to_rfc3339())
+            .await;
+        self.feed_seen_at = Some(now);
+        self.feed_unread_count = 0;
+    }
+
+    async fn refresh_feed_unread(&mut self) {
+        if let Ok(c) = self.cache.count_feed_unread(self.feed_seen_at).await {
+            self.feed_unread_count = c;
+        }
     }
 
     async fn open_pr_detail(&mut self, pr: PullRequest) {
@@ -2011,6 +2287,7 @@ impl App {
             kind: DetailKind::Pr,
             pr: Some(pr),
             issue: None,
+            release: None,
             comments: Vec::new(),
             comments_loaded: false,
         });
@@ -2036,6 +2313,10 @@ impl App {
     }
 
     async fn schedule_prefetch(&mut self) {
+        if self.tab().is_feed_view() {
+            let _ = self.sync_tx.send(SyncRequest::RefreshFeed).await;
+            return;
+        }
         if self.tab().is_all_view() {
             self.ensure_filter_seeded(RepoView::Prs);
             let query = self.build_search_query(RepoView::Prs, None);
@@ -2057,6 +2338,12 @@ impl App {
                 let query = self.build_search_query(RepoView::Issues, Some(&repo));
                 SyncRequest::RefreshIssues { repo_id: repo.id, query }
             }
+            RepoView::Releases => SyncRequest::RefreshReleases {
+                repo_id: repo.id,
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+                allow_commits: true,
+            },
             RepoView::Readme => SyncRequest::RefreshReadme {
                 repo_id: repo.id,
                 owner: repo.owner.clone(),
@@ -2119,14 +2406,32 @@ impl App {
             if let Some(is) = &d.issue {
                 return Some(is.html_url());
             }
+            if let Some(r) = &d.release {
+                return Some(r.url.clone()).filter(|u| !u.is_empty());
+            }
         }
         match self.tab().pane {
             Pane::Repos => self.tab().current_repo().map(|r| r.html_url()),
-            Pane::Middle => match self.tab().view {
-                RepoView::Prs => self.current_visible_pr().map(|p| p.html_url()),
-                RepoView::Issues => self.current_visible_issue().map(|i| i.html_url()),
-                RepoView::Readme => self.tab().current_repo().map(|r| r.html_url()),
-            },
+            Pane::Middle => {
+                if self.tab().is_feed_view() {
+                    return self
+                        .tab()
+                        .feed
+                        .get(self.tab().feed_idx)
+                        .map(|e| e.url.clone())
+                        .filter(|u| !u.is_empty());
+                }
+                match self.tab().view {
+                    RepoView::Prs => self.current_visible_pr().map(|p| p.html_url()),
+                    RepoView::Issues => self.current_visible_issue().map(|i| i.html_url()),
+                    RepoView::Releases => self
+                        .tab()
+                        .current_release()
+                        .map(|e| e.url.clone())
+                        .filter(|u| !u.is_empty()),
+                    RepoView::Readme => self.tab().current_repo().map(|r| r.html_url()),
+                }
+            }
         }
     }
 
@@ -2489,7 +2794,7 @@ impl App {
                         self.tab_mut().issue_idx = i;
                     }
                 }
-                RepoView::Readme => {}
+                RepoView::Releases | RepoView::Readme => {}
             },
         }
         Ok(())

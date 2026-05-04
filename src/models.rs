@@ -24,6 +24,10 @@ pub struct Repo {
     pub open_pr_count: i64,
     pub open_issue_count: i64,
     pub score: f64,
+    pub node_id: Option<String>,
+    pub release_source: ReleaseSource,
+    pub release_source_path: Option<String>,
+    pub releases_fetched_at: Option<DateTime<Utc>>,
 }
 
 impl Repo {
@@ -153,6 +157,89 @@ pub struct Readme {
     pub repo_id: i64,
     pub content: String,
     pub fetched_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReleaseSource {
+    Unknown,
+    None,
+    Releases,
+    Tags,
+    Changelog,
+    Commits,
+}
+
+impl ReleaseSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReleaseSource::Unknown => "unknown",
+            ReleaseSource::None => "none",
+            ReleaseSource::Releases => "releases",
+            ReleaseSource::Tags => "tags",
+            ReleaseSource::Changelog => "changelog",
+            ReleaseSource::Commits => "commits",
+        }
+    }
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "none" => ReleaseSource::None,
+            "releases" => ReleaseSource::Releases,
+            "tags" => ReleaseSource::Tags,
+            "changelog" => ReleaseSource::Changelog,
+            "commits" => ReleaseSource::Commits,
+            _ => ReleaseSource::Unknown,
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            ReleaseSource::Releases => "release",
+            ReleaseSource::Tags => "tag",
+            ReleaseSource::Changelog => "changelog",
+            ReleaseSource::Commits => "commit",
+            _ => "—",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReleaseKind {
+    GhRelease,
+    GitTag,
+    Changelog,
+    Commit,
+}
+
+impl ReleaseKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReleaseKind::GhRelease => "release",
+            ReleaseKind::GitTag => "tag",
+            ReleaseKind::Changelog => "changelog",
+            ReleaseKind::Commit => "commit",
+        }
+    }
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "tag" => ReleaseKind::GitTag,
+            "changelog" => ReleaseKind::Changelog,
+            "commit" => ReleaseKind::Commit,
+            _ => ReleaseKind::GhRelease,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseEntry {
+    pub repo_id: i64,
+    pub repo_full_name: String,
+    pub kind: ReleaseKind,
+    pub version: Option<String>,
+    pub title: Option<String>,
+    pub body: String,
+    pub published_at: Option<DateTime<Utc>>,
+    pub url: String,
+    pub external_id: String,
+    pub is_prerelease: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

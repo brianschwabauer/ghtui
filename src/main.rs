@@ -3,6 +3,7 @@
 mod app;
 mod auth;
 mod cache;
+mod changelog;
 mod config;
 mod diff;
 mod error;
@@ -98,6 +99,7 @@ async fn run() -> Result<()> {
     {
         let query = app.bootstrap_all_prs_query();
         let _ = app.sync_tx.send(crate::sync::SyncRequest::RefreshAllPrs { query }).await;
+        let _ = app.sync_tx.send(crate::sync::SyncRequest::RefreshFeed).await;
     }
 
     let mut terminal = enter_terminal()?;

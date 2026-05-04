@@ -6,6 +6,7 @@ use ratatui::Frame;
 
 use crate::app::{App, Pane, RepoView};
 use crate::theme::MOCHA;
+use crate::ui::markdown;
 
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
@@ -16,6 +17,10 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
+    if app.tab().is_feed_view() {
+        render_release_preview(f, app, inner, true);
+        return;
+    }
     if app.tab().pane == Pane::Repos {
         render_repo_preview(f, app, inner);
         return;
@@ -35,8 +40,59 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
                 render_repo_preview(f, app, inner);
             }
         }
+        RepoView::Releases => render_release_preview(f, app, inner, false),
         RepoView::Readme => render_readme_preview(f, app, inner),
     }
+}
+
+fn render_release_preview(f: &mut Frame, app: &App, area: Rect, feed: bool) {
+    let entry = if feed {
+        app.tab().feed.get(app.tab().feed_idx)
+    } else {
+        app.tab().releases.get(app.tab().release_idx)
+    };
+    let Some(e) = entry else {
+        f.render_widget(Paragraph::new("").style(MOCHA.dim()), area);
+        return;
+    };
+    let mut lines = Vec::<Line>::new();
+    if feed {
+        lines.push(Line::from(Span::styled(
+            e.repo_full_name.clone(),
+            Style::default().fg(MOCHA.lavender),
+        )));
+    }
+    let label = e
+        .title
+        .clone()
+        .or_else(|| e.version.clone())
+        .unwrap_or_else(|| "—".into());
+    lines.push(Line::from(Span::styled(
+        label,
+        Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD),
+    )));
+    if let Some(v) = &e.version {
+        if e.title.as_deref() != Some(v.as_str()) {
+            lines.push(Line::from(Span::styled(v.clone(), MOCHA.muted())));
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        crate::ui::middle::relative_time(e.published_at),
+        MOCHA.dim(),
+    )));
+    if e.is_prerelease {
+        lines.push(Line::from(Span::styled(
+            "pre-release",
+            Style::default().fg(MOCHA.peach),
+        )));
+    }
+    if !e.body.trim().is_empty() {
+        lines.push(Line::from(""));
+        for ml in markdown::render(&e.body) {
+            lines.push(ml);
+        }
+    }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 fn render_repo_preview(f: &mut Frame, app: &App, area: Rect) {

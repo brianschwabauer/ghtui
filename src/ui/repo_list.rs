@@ -30,8 +30,9 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         .filter_map(|&i| app.tab().repos.get(i))
         .collect();
 
-    let mut items: Vec<ListItem> = Vec::with_capacity(visible.len() + 5);
+    let mut items: Vec<ListItem> = Vec::with_capacity(visible.len() + 6);
     items.push(all_item(app));
+    items.push(feed_item(app));
 
     let mut last_group: Option<RepoGroup> = None;
     for repo in &visible {
@@ -57,11 +58,36 @@ fn all_item(app: &App) -> ListItem<'static> {
     let count: i64 = app.tab().repos.iter().map(|r| r.open_pr_count).sum();
     let mut spans = vec![
         Span::styled("✦ ", Style::default().fg(MOCHA.peach)),
-        Span::styled("All", Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            "All PRs",
+            Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD),
+        ),
     ];
     if count > 0 {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(format!("{}", count), Style::default().fg(MOCHA.subtext0)));
+    }
+    ListItem::new(Line::from(spans))
+}
+
+fn feed_item(app: &App) -> ListItem<'static> {
+    let unread = app.feed_unread_count;
+    let mut spans = vec![
+        // `↯` is a 1-col zigzag arrow — visually a lightning bolt, but
+        // unlike `⚡` it isn't classified as East Asian Wide, so it lines up
+        // cleanly with `✦` above.
+        Span::styled("↯ ", Style::default().fg(MOCHA.yellow)),
+        Span::styled(
+            "Feed",
+            Style::default().fg(MOCHA.text).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if unread > 0 {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            format!("{}", unread),
+            Style::default().fg(MOCHA.peach).add_modifier(Modifier::BOLD),
+        ));
     }
     ListItem::new(Line::from(spans))
 }
@@ -138,6 +164,9 @@ fn elide_repo(owner: &str, name: &str, max: usize) -> String {
 }
 
 fn visible_index_filtered(app: &App, filtered: &[usize]) -> usize {
+    if app.tab().is_feed_view() {
+        return 1;
+    }
     if app.tab().repo_idx == 0 {
         return 0;
     }
@@ -145,7 +174,8 @@ fn visible_index_filtered(app: &App, filtered: &[usize]) -> usize {
     let Some(pos) = filtered.iter().position(|&i| i == target) else {
         return 0;
     };
-    let mut idx = 1;
+    // 0 = All, 1 = Feed, then repo group headers + repos.
+    let mut idx = 2;
     let mut last_group: Option<RepoGroup> = None;
     for (n, &orig_idx) in filtered.iter().enumerate() {
         let repo = &app.tab().repos[orig_idx];
