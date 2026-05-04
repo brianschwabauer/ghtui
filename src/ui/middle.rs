@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::{App, PageState, Pane, RepoView};
@@ -116,13 +116,13 @@ fn render_pr_list(
         .filter_map(|&i| prs.get(i))
         .map(|p| pr_item(p, show_repo))
         .collect();
-    let mut state = ListState::default();
     let pos = visible.iter().position(|&i| i == idx).unwrap_or(0);
+    let mut state = app.tab().pr_list_state.borrow_mut();
     state.select(Some(pos.min(visible.len().saturating_sub(1))));
     let list = List::new(items)
         .highlight_style(MOCHA.selected())
         .highlight_symbol(if app.tab().pane == Pane::Middle { "▎ " } else { "  " });
-    f.render_stateful_widget(list, list_area, &mut state);
+    f.render_stateful_widget(list, list_area, &mut *state);
     render_load_more_hint(f, hint_area, page, prs.len());
 }
 
@@ -249,13 +249,13 @@ fn render_issue_list(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
         .filter_map(|&i| issues.get(i))
         .map(issue_item)
         .collect();
-    let mut state = ListState::default();
     let pos = visible.iter().position(|&i| i == app.tab().issue_idx).unwrap_or(0);
+    let mut state = app.tab().issue_list_state.borrow_mut();
     state.select(Some(pos.min(visible.len().saturating_sub(1))));
     let list = List::new(items)
         .highlight_style(MOCHA.selected())
         .highlight_symbol(if app.tab().pane == Pane::Middle { "▎ " } else { "  " });
-    f.render_stateful_widget(list, list_area, &mut state);
+    f.render_stateful_widget(list, list_area, &mut *state);
     render_load_more_hint(f, hint_area, page, issues.len());
 }
 
@@ -369,12 +369,12 @@ fn render_release_list(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
     }
     let idx = app.tab().release_idx.min(entries.len() - 1);
     let items: Vec<ListItem> = entries.iter().map(|e| release_item(e, false)).collect();
-    let mut state = ListState::default();
+    let mut state = app.tab().release_list_state.borrow_mut();
     state.select(Some(idx));
     let list = List::new(items)
         .highlight_style(MOCHA.selected())
         .highlight_symbol(if app.tab().pane == Pane::Middle { "▎ " } else { "  " });
-    f.render_stateful_widget(list, area, &mut state);
+    f.render_stateful_widget(list, area, &mut *state);
 }
 
 fn render_feed_list(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
@@ -390,12 +390,12 @@ fn render_feed_list(f: &mut Frame, app: &App, area: Rect, loaded: bool) {
     }
     let idx = app.tab().feed_idx.min(entries.len() - 1);
     let items: Vec<ListItem> = entries.iter().map(|e| release_item(e, true)).collect();
-    let mut state = ListState::default();
+    let mut state = app.tab().feed_list_state.borrow_mut();
     state.select(Some(idx));
     let list = List::new(items)
         .highlight_style(MOCHA.selected())
         .highlight_symbol(if app.tab().pane == Pane::Middle { "▎ " } else { "  " });
-    f.render_stateful_widget(list, area, &mut state);
+    f.render_stateful_widget(list, area, &mut *state);
 }
 
 fn release_item(e: &ReleaseEntry, show_repo: bool) -> ListItem<'static> {

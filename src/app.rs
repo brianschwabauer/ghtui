@@ -194,6 +194,10 @@ pub struct Tab {
     pub issue_filter: HashMap<i64, FilterState>,
     pub pr_filter_seeded: HashSet<Option<i64>>,
     pub issue_filter_seeded: HashSet<i64>,
+    pub pr_list_state: std::cell::RefCell<ratatui::widgets::ListState>,
+    pub issue_list_state: std::cell::RefCell<ratatui::widgets::ListState>,
+    pub release_list_state: std::cell::RefCell<ratatui::widgets::ListState>,
+    pub feed_list_state: std::cell::RefCell<ratatui::widgets::ListState>,
 }
 
 impl Tab {
@@ -234,6 +238,10 @@ impl Tab {
             issue_filter: HashMap::new(),
             pr_filter_seeded: HashSet::new(),
             issue_filter_seeded: HashSet::new(),
+            pr_list_state: std::cell::RefCell::new(ratatui::widgets::ListState::default()),
+            issue_list_state: std::cell::RefCell::new(ratatui::widgets::ListState::default()),
+            release_list_state: std::cell::RefCell::new(ratatui::widgets::ListState::default()),
+            feed_list_state: std::cell::RefCell::new(ratatui::widgets::ListState::default()),
         }
     }
 
