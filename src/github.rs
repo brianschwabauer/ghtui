@@ -112,11 +112,17 @@ pub struct Github {
 }
 
 impl Github {
-    pub async fn new(token: &str) -> Result<Self> {
+    pub async fn new(token: &str, known_viewer: Option<&str>) -> Result<Self> {
         let octo = Octocrab::builder()
             .personal_token(token.to_string())
             .build()?;
-        let viewer = octo.current().user().await?.login;
+        // Skip the viewer GraphQL roundtrip on the boot path when we already
+        // know the login (e.g. from `gh`'s hosts.yml). Saves ~500ms before
+        // the TUI first paints.
+        let viewer = match known_viewer {
+            Some(v) if !v.is_empty() => v.to_string(),
+            _ => octo.current().user().await?.login,
+        };
         let http = reqwest::Client::builder()
             .user_agent(concat!("ghtui/", env!("CARGO_PKG_VERSION")))
             .build()?;

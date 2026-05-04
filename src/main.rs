@@ -107,7 +107,7 @@ async fn run() -> Result<()> {
 
     let cfg = Config::load()?;
     let auth = auth::load()?;
-    let gh = Github::new(&auth.token).await?;
+    let gh = Github::new(&auth.token, auth.login.as_deref()).await?;
     let cache = Cache::open(&config::cache_db_path())?;
     let (sync_tx, sync_rx) = Syncer::spawn(cache.clone(), gh.clone(), cfg.sync_interval_secs);
 
@@ -158,7 +158,7 @@ async fn run_diagnose() -> Result<()> {
         Ok(a) => {
             println!("auth source: {}", a.source.label());
             println!("login:       {}", a.login.as_deref().unwrap_or("(unknown)"));
-            match Github::new(&a.token).await {
+            match Github::new(&a.token, a.login.as_deref()).await {
                 Ok(gh) => {
                     println!("viewer:      {}", gh.viewer);
                     if let Err(e) = gh.refresh_rate_limit().await {
