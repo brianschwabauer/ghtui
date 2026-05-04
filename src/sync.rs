@@ -89,6 +89,9 @@ impl Syncer {
 
     async fn run(mut self) {
         let _ = self.events.send(SyncEvent::Status(SyncStatus::Syncing)).await;
+        // Best-effort initial rate-limit fetch; the /rate_limit endpoint
+        // itself does not consume quota, so this is free.
+        let _ = self.gh.refresh_rate_limit().await;
         if let Err(e) = self.refresh_repos().await {
             let _ = self.events.send(SyncEvent::Error(e.to_string())).await;
         }
@@ -101,6 +104,7 @@ impl Syncer {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    let _ = self.gh.refresh_rate_limit().await;
                     self.handle(SyncRequest::Tick, &mut in_flight).await;
                 }
                 Some(req) = self.rx.recv() => {
@@ -227,8 +231,17 @@ impl Syncer {
     }
 
     async fn refresh_readme(&self, repo_id: i64, owner: &str, name: &str) -> Result<()> {
-        let content = self.gh.get_readme(owner, name).await?;
-        self.cache.upsert_readme(repo_id, &content).await?;
+        let etag = self.cache.get_readme_etag(repo_id).await.ok().flatten();
+        match self.gh.get_readme(owner, name, etag.as_deref()).await? {
+            crate::github::ReadmeFetch::NotModified => {
+                let _ = self.cache.touch_readme(repo_id).await;
+            }
+            crate::github::ReadmeFetch::Modified { content, etag } => {
+                self.cache
+                    .upsert_readme(repo_id, &content, etag.as_deref())
+                    .await?;
+            }
+        }
         let _ = self.events.send(SyncEvent::ReadmeUpdated(repo_id)).await;
         Ok(())
     }

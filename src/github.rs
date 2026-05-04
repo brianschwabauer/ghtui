@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
 use octocrab::Octocrab;
@@ -9,6 +9,53 @@ use crate::error::{Error, Result};
 use crate::models::{
     CiState, Comment, Issue, PullRequest, ReleaseEntry, ReleaseKind, Repo, ReviewState, Section,
 };
+
+#[derive(Clone, Debug)]
+pub struct RateLimitSnapshot {
+    pub core_remaining: u64,
+    pub core_limit: u64,
+    pub core_reset_at: DateTime<Utc>,
+    pub graphql_remaining: u64,
+    pub graphql_limit: u64,
+    pub graphql_reset_at: DateTime<Utc>,
+    pub search_remaining: u64,
+    pub search_limit: u64,
+    pub search_reset_at: DateTime<Utc>,
+    pub fetched_at: DateTime<Utc>,
+}
+
+impl RateLimitSnapshot {
+    /// Remaining count across the *long-window* buckets that ghtui can
+    /// actually exhaust under sustained use. The search bucket is
+    /// deliberately excluded: search has a 30-per-minute cap, so 30
+    /// remaining is its healthy ceiling, not a near-empty state — using it
+    /// for the low-quota warning would make the warning permanent.
+    pub fn warn_remaining(&self) -> u64 {
+        self.graphql_remaining.min(self.core_remaining)
+    }
+
+    /// Reset time of whichever long-window bucket has the fewer remaining
+    /// requests — i.e. the one the warning is referring to. This means the
+    /// "resets in N minutes" message lines up with the bucket the user is
+    /// being warned about, not the always-resetting-every-minute search
+    /// bucket.
+    pub fn warn_reset_at(&self) -> DateTime<Utc> {
+        if self.graphql_remaining <= self.core_remaining {
+            self.graphql_reset_at
+        } else {
+            self.core_reset_at
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ReadmeFetch {
+    /// Server returned a fresh body — write it to the cache and remember the
+    /// new ETag for the next conditional request.
+    Modified { content: String, etag: Option<String> },
+    /// Server replied 304 Not Modified — the cached copy is still valid.
+    NotModified,
+}
 
 const SEARCH_PR_QUERY: &str = r#"
 query($q: String!, $cursor: String, $first: Int!) {
@@ -56,6 +103,12 @@ query($q: String!, $cursor: String, $first: Int!) {
 pub struct Github {
     octo: Arc<Octocrab>,
     pub viewer: String,
+    rate_limit: Arc<RwLock<Option<RateLimitSnapshot>>>,
+    /// Held privately so we can issue conditional REST requests (e.g. README
+    /// fetch with `If-None-Match`) that octocrab's typed wrappers don't
+    /// expose.
+    token: String,
+    http: reqwest::Client,
 }
 
 impl Github {
@@ -64,7 +117,47 @@ impl Github {
             .personal_token(token.to_string())
             .build()?;
         let viewer = octo.current().user().await?.login;
-        Ok(Github { octo: Arc::new(octo), viewer })
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("ghtui/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Github {
+            octo: Arc::new(octo),
+            viewer,
+            rate_limit: Arc::new(RwLock::new(None)),
+            token: token.to_string(),
+            http,
+        })
+    }
+
+    /// Read the current cached rate-limit snapshot. Updated by
+    /// [`Self::refresh_rate_limit`] from the sync task.
+    pub fn rate_limit(&self) -> Option<RateLimitSnapshot> {
+        self.rate_limit.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Fetch /rate_limit (this endpoint itself does not consume quota) and
+    /// update the cached snapshot. Call from the background sync task.
+    pub async fn refresh_rate_limit(&self) -> Result<()> {
+        let r = self.octo.ratelimit().get().await?;
+        let core = &r.resources.core;
+        let search = &r.resources.search;
+        let graphql = r.resources.graphql.as_ref().unwrap_or(&r.rate);
+        let snap = RateLimitSnapshot {
+            core_remaining: core.remaining as u64,
+            core_limit: core.limit as u64,
+            core_reset_at: epoch_to_dt(core.reset),
+            graphql_remaining: graphql.remaining as u64,
+            graphql_limit: graphql.limit as u64,
+            graphql_reset_at: epoch_to_dt(graphql.reset),
+            search_remaining: search.remaining as u64,
+            search_limit: search.limit as u64,
+            search_reset_at: epoch_to_dt(search.reset),
+            fetched_at: Utc::now(),
+        };
+        if let Ok(mut w) = self.rate_limit.write() {
+            *w = Some(snap);
+        }
+        Ok(())
     }
 
     pub async fn list_my_repos(&self) -> Result<Vec<Repo>> {
@@ -461,17 +554,44 @@ impl Github {
         Ok(IssuesPage { items, end_cursor, has_next, total_count })
     }
 
-    pub async fn get_readme(&self, owner: &str, name: &str) -> Result<String> {
-        match self.octo.repos(owner, name).get_readme().send().await {
-            Ok(content) => {
-                if let Some(decoded) = content.decoded_content() {
-                    Ok(decoded)
-                } else {
-                    Ok(String::new())
-                }
-            }
-            Err(_) => Ok(String::new()),
+    /// Fetch a repository README. If `etag` is supplied, send `If-None-Match`
+    /// so an unchanged README returns 304 and costs no quota.
+    pub async fn get_readme(
+        &self,
+        owner: &str,
+        name: &str,
+        etag: Option<&str>,
+    ) -> Result<ReadmeFetch> {
+        let url = format!("https://api.github.com/repos/{}/{}/readme", owner, name);
+        let mut req = self
+            .http
+            .get(&url)
+            .header("Accept", "application/vnd.github.raw")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .bearer_auth(&self.token);
+        if let Some(e) = etag {
+            req = req.header("If-None-Match", e);
         }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if status.as_u16() == 304 {
+            return Ok(ReadmeFetch::NotModified);
+        }
+        if status.as_u16() == 404 {
+            // Repo with no README — treat as a known-empty result, not an
+            // error, so the cache stops re-asking.
+            return Ok(ReadmeFetch::Modified { content: String::new(), etag: None });
+        }
+        if !status.is_success() {
+            return Err(Error::Other(format!("readme fetch: HTTP {}", status)));
+        }
+        let new_etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|h| h.to_str().ok())
+            .map(String::from);
+        let content = resp.text().await.unwrap_or_default();
+        Ok(ReadmeFetch::Modified { content, etag: new_etag })
     }
 
     pub async fn get_pr_body(&self, owner: &str, name: &str, number: u64) -> Result<String> {
@@ -1020,6 +1140,10 @@ fn parse_dt(v: &Value) -> Option<DateTime<Utc>> {
     v.as_str()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|d| d.with_timezone(&Utc))
+}
+
+fn epoch_to_dt(secs: u64) -> DateTime<Utc> {
+    DateTime::<Utc>::from_timestamp(secs as i64, 0).unwrap_or_else(Utc::now)
 }
 
 fn parse_repo_node(n: &Value, viewer: &str, starred: bool) -> Option<Repo> {

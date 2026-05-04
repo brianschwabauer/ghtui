@@ -526,6 +526,14 @@ impl DiffView {
 pub struct SuspendCommand {
     pub program: String,
     pub args: Vec<String>,
+    pub follow_up: Option<SuspendFollowUp>,
+}
+
+#[derive(Clone, Debug)]
+pub enum SuspendFollowUp {
+    /// After the editor exits, read the file and submit its contents as a
+    /// comment on the given target. The temp file is removed afterwards.
+    Comment { target: Target, file: std::path::PathBuf },
 }
 
 impl App {
@@ -2771,8 +2779,50 @@ impl App {
     }
 
     fn start_comment(&mut self, t: Target) {
-        self.input_buffer.clear();
-        self.overlay = Overlay::Input(InputKind::Comment(t));
+        // PLAN: `c` opens $EDITOR with a temp file (like `git commit`). On
+        // editor exit, the file's contents become the comment body. If
+        // writing the temp file fails, fall back to the inline tui-input
+        // overlay so the action is still possible.
+        let stamp = chrono::Utc::now().timestamp_millis();
+        let path = std::env::temp_dir().join(format!(
+            "ghtui-comment-{}-{}.md",
+            std::process::id(),
+            stamp
+        ));
+        let header = format!(
+            "\n\n# commenting on #{} {} — lines starting with '#' are ignored\n",
+            t.number(),
+            t.title()
+        );
+        if std::fs::write(&path, header.as_bytes()).is_err() {
+            self.input_buffer.clear();
+            self.overlay = Overlay::Input(InputKind::Comment(t));
+            return;
+        }
+        self.pending_suspend = Some(SuspendCommand {
+            program: self.config.editor.clone(),
+            args: vec![path.to_string_lossy().into_owned()],
+            follow_up: Some(SuspendFollowUp::Comment { target: t, file: path }),
+        });
+    }
+
+    pub async fn complete_suspend(&mut self, cmd: &SuspendCommand) -> Result<()> {
+        let Some(follow_up) = cmd.follow_up.clone() else { return Ok(()) };
+        match follow_up {
+            SuspendFollowUp::Comment { target, file } => {
+                let raw = std::fs::read_to_string(&file).unwrap_or_default();
+                let _ = std::fs::remove_file(&file);
+                let body = strip_comment_lines(&raw);
+                if body.trim().is_empty() {
+                    self.flash("comment cancelled (empty body)");
+                    return Ok(());
+                }
+                self.flash(&format!("commenting on #{}…", target.number()));
+                self.pending_action =
+                    Some(PendingAction::Comment { target, body });
+            }
+        }
+        Ok(())
     }
 
     fn start_request_changes(&mut self, pr: PullRequest) {
@@ -2871,6 +2921,23 @@ fn parse_repo(full: &str, number: u64) -> (String, String, u64) {
     let owner = it.next().unwrap_or("").to_string();
     let name = it.next().unwrap_or("").to_string();
     (owner, name, number)
+}
+
+/// Drop lines beginning with `#` (after optional whitespace) so the editor
+/// header isn't submitted as part of the comment. Mirrors `git commit`.
+fn strip_comment_lines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for line in s.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out
 }
 
 pub fn is_open(state: &str) -> bool {

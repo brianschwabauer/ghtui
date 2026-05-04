@@ -6,24 +6,56 @@ use crate::error::{Error, Result};
 pub struct Auth {
     pub token: String,
     pub login: Option<String>,
+    pub source: AuthSource,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AuthSource {
+    EnvVar,
+    GhHosts,
+    GhCommand,
+}
+
+impl AuthSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            AuthSource::EnvVar => "$GITHUB_TOKEN",
+            AuthSource::GhHosts => "gh hosts.yml",
+            AuthSource::GhCommand => "gh auth token",
+        }
+    }
 }
 
 pub fn load() -> Result<Auth> {
     if let Ok(t) = std::env::var("GITHUB_TOKEN") {
         if !t.is_empty() {
-            return Ok(Auth { token: t, login: None });
+            // Drop the env var from the process environment so it doesn't
+            // leak into child processes (e.g. $EDITOR) or /proc/<pid>/environ.
+            std::env::remove_var("GITHUB_TOKEN");
+            return Ok(Auth { token: t, login: None, source: AuthSource::EnvVar });
         }
     }
     let login = read_gh_user();
     if let Some(token) = read_gh_hosts_token()? {
-        return Ok(Auth { token, login });
+        return Ok(Auth { token, login, source: AuthSource::GhHosts });
     }
-    if let Some(token) = run_gh_auth_token() {
-        return Ok(Auth { token, login });
+    match run_gh_auth_token() {
+        GhAuthResult::Token(token) => Ok(Auth { token, login, source: AuthSource::GhCommand }),
+        GhAuthResult::NotInstalled => Err(Error::Auth(
+            "no GitHub token found, and `gh` CLI is not installed.\n\
+             Install it from https://cli.github.com and run `gh auth login`,\n\
+             or set the $GITHUB_TOKEN environment variable.".into(),
+        )),
+        GhAuthResult::NoToken => Err(Error::Auth(
+            "no GitHub token found — run `gh auth login` or set $GITHUB_TOKEN".into(),
+        )),
     }
-    Err(Error::Auth(
-        "no token found — run `gh auth login` or set $GITHUB_TOKEN".into(),
-    ))
+}
+
+enum GhAuthResult {
+    Token(String),
+    NotInstalled,
+    NoToken,
 }
 
 fn gh_hosts_path() -> PathBuf {
@@ -57,15 +89,22 @@ fn read_gh_user() -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn run_gh_auth_token() -> Option<String> {
-    let out = Command::new("gh").args(["auth", "token"]).output().ok()?;
+fn run_gh_auth_token() -> GhAuthResult {
+    let out = match Command::new("gh").args(["auth", "token"]).output() {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return GhAuthResult::NotInstalled,
+        Err(_) => return GhAuthResult::NoToken,
+    };
     if !out.status.success() {
-        return None;
+        return GhAuthResult::NoToken;
     }
-    let token = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    let token = match String::from_utf8(out.stdout) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => return GhAuthResult::NoToken,
+    };
     if token.is_empty() {
-        None
+        GhAuthResult::NoToken
     } else {
-        Some(token)
+        GhAuthResult::Token(token)
     }
 }

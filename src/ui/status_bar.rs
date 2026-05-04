@@ -37,11 +37,27 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         ),
         None => "not synced".into(),
     };
+
+    // Surface API rate-limit pressure only when the long-window buckets
+    // (graphql, core) are below 500 — at that point the user might run
+    // out before their next reset. The search bucket is deliberately
+    // excluded; its 30/minute cap means 30 is the healthy ceiling, not a
+    // near-empty state.
+    let rate_warning = app.gh.rate_limit().and_then(|rl| {
+        let remaining = rl.warn_remaining();
+        if remaining >= 500 { return None; }
+        let mins = (rl.warn_reset_at() - chrono::Utc::now()).num_minutes().max(0);
+        Some((remaining, format!("api: {} left, resets in {}m", remaining, mins)))
+    });
+
+    let mut right_spans: Vec<Span> = Vec::new();
+    if let Some((remaining, msg)) = rate_warning {
+        let warn_color = if remaining < 100 { MOCHA.red } else { MOCHA.peach };
+        right_spans.push(Span::styled(format!(" {}  ", msg), Style::default().fg(warn_color)));
+    }
     let right_text = format!(" {}  ", synced);
-    let right_spans = vec![
-        Span::styled(right_text, MOCHA.dim()),
-        Span::styled(icon, Style::default().fg(color)),
-    ];
+    right_spans.push(Span::styled(right_text, MOCHA.dim()));
+    right_spans.push(Span::styled(icon, Style::default().fg(color)));
 
     let total = area.width as usize;
     let left_str: String = left.iter().map(|s| s.content.as_ref()).collect();
