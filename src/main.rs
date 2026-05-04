@@ -332,6 +332,13 @@ async fn main_loop(
         #[cfg(not(unix))]
         let signal_arm = std::future::pending::<()>();
 
+        let prefetch_arm = async {
+            match app.prefetch_due_at {
+                Some(t) => tokio::time::sleep_until(t).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
             ev = events.next() => {
                 match ev {
@@ -343,6 +350,9 @@ async fn main_loop(
             }
             Some(s) = app.sync_rx.recv() => {
                 app.handle_sync_event(s).await?;
+            }
+            _ = prefetch_arm => {
+                app.run_pending_prefetch().await;
             }
             _ = redraw.tick() => {}
             _ = signal_arm => {

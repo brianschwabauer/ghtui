@@ -476,6 +476,7 @@ pub struct App {
     pub needs_full_redraw: bool,
     pub feed_seen_at: Option<DateTime<Utc>>,
     pub feed_unread_count: i64,
+    pub prefetch_due_at: Option<tokio::time::Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -608,6 +609,7 @@ impl App {
             needs_full_redraw: false,
             feed_seen_at,
             feed_unread_count,
+            prefetch_due_at: None,
         })
     }
 
@@ -2118,7 +2120,7 @@ impl App {
                 self.restore_repo_selections();
                 self.snap_pr_to_visible();
                 self.snap_issue_to_visible();
-                self.schedule_prefetch().await;
+                self.defer_prefetch();
             }
             Pane::Middle => {
                 if self.tab().is_feed_view() {
@@ -2358,15 +2360,25 @@ impl App {
             .await;
     }
 
+    pub fn defer_prefetch(&mut self) {
+        let delay = Duration::from_millis(self.config.prefetch_delay_ms);
+        self.prefetch_due_at = Some(tokio::time::Instant::now() + delay);
+    }
+
+    pub async fn run_pending_prefetch(&mut self) {
+        self.prefetch_due_at = None;
+        self.schedule_prefetch().await;
+    }
+
     async fn schedule_prefetch(&mut self) {
         if self.tab().is_feed_view() {
-            let _ = self.sync_tx.send(SyncRequest::RefreshFeed).await;
+            let _ = self.sync_tx.try_send(SyncRequest::RefreshFeed);
             return;
         }
         if self.tab().is_all_view() {
             self.ensure_filter_seeded(RepoView::Prs);
             let query = self.build_search_query(RepoView::Prs, None);
-            let _ = self.sync_tx.send(SyncRequest::RefreshAllPrs { query }).await;
+            let _ = self.sync_tx.try_send(SyncRequest::RefreshAllPrs { query });
             return;
         }
         let view = self.tab().view;
@@ -2396,7 +2408,7 @@ impl App {
                 name: repo.name.clone(),
             },
         };
-        let _ = self.sync_tx.send(req).await;
+        let _ = self.sync_tx.try_send(req);
     }
 
     async fn new_tab(&mut self) -> Result<()> {
@@ -2903,7 +2915,7 @@ impl App {
                     self.restore_repo_selections();
                     self.snap_pr_to_visible();
                     self.snap_issue_to_visible();
-                    self.schedule_prefetch().await;
+                    self.defer_prefetch();
                 }
             }
             Pane::Middle => match self.tab().view {
