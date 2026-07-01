@@ -13,18 +13,60 @@ pub const PAGE_SIZE: i32 = 50;
 pub const ALL_PAGE_SIZE: i32 = 100;
 pub const ALL_MAX_PAGES: usize = 20;
 
+/// How to fetch a repo's PR/issue list.
+///
+/// `Repo` hits the repository GraphQL listing directly: it is
+/// read-after-write consistent (a just-created PR appears immediately) and
+/// covers the full set of items in the requested states, so the cache can be
+/// reconciled against it. `Search` goes through GitHub's search index, which
+/// lags writes by up to a minute and only returns matching items, so its
+/// results are merged into the cache without deleting anything.
+#[derive(Debug, Clone)]
+pub enum ListSource {
+    Repo { owner: String, name: String, include_closed: bool },
+    Search { query: String },
+}
+
+impl ListSource {
+    fn key(&self) -> String {
+        match self {
+            ListSource::Repo { owner, name, include_closed } => {
+                format!("repo:{}/{}:{}", owner, name, include_closed)
+            }
+            ListSource::Search { query } => format!("search:{}", query),
+        }
+    }
+}
+
+/// Same split for the cross-repo "All PRs" view: `Viewer` lists the viewer's
+/// own PRs via GraphQL (consistent), `Search` uses the lagging search index.
+#[derive(Debug, Clone)]
+pub enum AllSource {
+    Viewer { include_closed: bool },
+    Search { query: String },
+}
+
+impl AllSource {
+    fn key(&self) -> String {
+        match self {
+            AllSource::Viewer { include_closed } => format!("viewer:{}", include_closed),
+            AllSource::Search { query } => format!("search:{}", query),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SyncRequest {
     RefreshRepos,
-    RefreshPrs { repo_id: i64, query: String },
-    RefreshIssues { repo_id: i64, query: String },
+    RefreshPrs { repo_id: i64, source: ListSource },
+    RefreshIssues { repo_id: i64, source: ListSource },
     RefreshReadme { repo_id: i64, owner: String, name: String },
     FetchPrComments { owner: String, name: String, number: i64 },
     FetchPrDiff { owner: String, name: String, number: i64 },
-    RefreshAllPrs { query: String },
-    LoadMorePrs { repo_id: i64, query: String, cursor: String },
-    LoadMoreIssues { repo_id: i64, query: String, cursor: String },
-    LoadMoreAllPrs { query: String, cursor: String },
+    RefreshAllPrs { source: AllSource },
+    LoadMorePrs { repo_id: i64, source: ListSource, cursor: String },
+    LoadMoreIssues { repo_id: i64, source: ListSource, cursor: String },
+    LoadMoreAllPrs { source: AllSource, cursor: String },
     RefreshReleases { repo_id: i64, owner: String, name: String, allow_commits: bool },
     RefreshFeed,
     Tick,
@@ -123,11 +165,11 @@ impl Syncer {
         let _ = self.events.send(SyncEvent::Status(SyncStatus::Syncing)).await;
         let res = match &req {
             SyncRequest::RefreshRepos | SyncRequest::Tick => self.refresh_repos().await,
-            SyncRequest::RefreshPrs { repo_id, query } => {
-                self.fetch_prs(*repo_id, query, None).await
+            SyncRequest::RefreshPrs { repo_id, source } => {
+                self.fetch_prs(*repo_id, source, None).await
             }
-            SyncRequest::RefreshIssues { repo_id, query } => {
-                self.fetch_issues(*repo_id, query, None).await
+            SyncRequest::RefreshIssues { repo_id, source } => {
+                self.fetch_issues(*repo_id, source, None).await
             }
             SyncRequest::RefreshReadme { repo_id, owner, name } => {
                 self.refresh_readme(*repo_id, owner, name).await
@@ -138,15 +180,15 @@ impl Syncer {
             SyncRequest::FetchPrDiff { owner, name, number } => {
                 self.fetch_pr_diff(owner, name, *number).await
             }
-            SyncRequest::RefreshAllPrs { query } => self.fetch_all_prs(query, None).await,
-            SyncRequest::LoadMorePrs { repo_id, query, cursor } => {
-                self.fetch_prs(*repo_id, query, Some(cursor.clone())).await
+            SyncRequest::RefreshAllPrs { source } => self.fetch_all_prs(source, None).await,
+            SyncRequest::LoadMorePrs { repo_id, source, cursor } => {
+                self.fetch_prs(*repo_id, source, Some(cursor.clone())).await
             }
-            SyncRequest::LoadMoreIssues { repo_id, query, cursor } => {
-                self.fetch_issues(*repo_id, query, Some(cursor.clone())).await
+            SyncRequest::LoadMoreIssues { repo_id, source, cursor } => {
+                self.fetch_issues(*repo_id, source, Some(cursor.clone())).await
             }
-            SyncRequest::LoadMoreAllPrs { query, cursor } => {
-                self.fetch_all_prs(query, Some(cursor.clone())).await
+            SyncRequest::LoadMoreAllPrs { source, cursor } => {
+                self.fetch_all_prs(source, Some(cursor.clone())).await
             }
             SyncRequest::RefreshReleases { repo_id, owner, name, allow_commits } => {
                 self.refresh_releases(*repo_id, owner, name, *allow_commits).await
@@ -182,12 +224,32 @@ impl Syncer {
     async fn fetch_prs(
         &self,
         repo_id: i64,
-        query: &str,
+        source: &ListSource,
         cursor: Option<String>,
     ) -> Result<()> {
         let append = cursor.is_some();
-        let page = self.gh.search_prs(query, cursor.as_deref(), PAGE_SIZE).await?;
-        self.cache.upsert_prs(repo_id, &page.items, false, false).await?;
+        let (mut page, include_closed, authoritative) = match source {
+            ListSource::Repo { owner, name, include_closed } => {
+                let page = self
+                    .gh
+                    .list_prs_page(owner, name, *include_closed, cursor.as_deref(), PAGE_SIZE)
+                    .await?;
+                (page, *include_closed, true)
+            }
+            ListSource::Search { query } => {
+                let page = self.gh.search_prs(query, cursor.as_deref(), PAGE_SIZE).await?;
+                (page, false, false)
+            }
+        };
+        for p in page.items.iter_mut() {
+            p.repo_id = repo_id;
+        }
+        // A single-page authoritative listing covers every PR in the
+        // requested states, so drop cached rows GitHub no longer reports
+        // (e.g. PRs closed outside this app that a state-filtered fetch
+        // would otherwise never see again).
+        let reconcile = authoritative && !append && !page.has_next;
+        self.cache.upsert_prs(repo_id, &page.items, include_closed, reconcile).await?;
         self.cache.record_sync(&format!("prs:{}", repo_id), "ok").await?;
         let _ = self
             .events
@@ -206,15 +268,28 @@ impl Syncer {
     async fn fetch_issues(
         &self,
         repo_id: i64,
-        query: &str,
+        source: &ListSource,
         cursor: Option<String>,
     ) -> Result<()> {
         let append = cursor.is_some();
-        let mut page = self.gh.search_issues(query, cursor.as_deref(), PAGE_SIZE).await?;
+        let (mut page, include_closed, authoritative) = match source {
+            ListSource::Repo { owner, name, include_closed } => {
+                let page = self
+                    .gh
+                    .list_issues_page(owner, name, *include_closed, cursor.as_deref(), PAGE_SIZE)
+                    .await?;
+                (page, *include_closed, true)
+            }
+            ListSource::Search { query } => {
+                let page = self.gh.search_issues(query, cursor.as_deref(), PAGE_SIZE).await?;
+                (page, false, false)
+            }
+        };
         for i in page.items.iter_mut() {
             i.repo_id = repo_id;
         }
-        self.cache.upsert_issues(repo_id, &page.items, false, false).await?;
+        let reconcile = authoritative && !append && !page.has_next;
+        self.cache.upsert_issues(repo_id, &page.items, include_closed, reconcile).await?;
         self.cache.record_sync(&format!("issues:{}", repo_id), "ok").await?;
         let _ = self
             .events
@@ -411,14 +486,22 @@ impl Syncer {
         Ok(())
     }
 
-    async fn fetch_all_prs(&self, query: &str, cursor: Option<String>) -> Result<()> {
+    async fn fetch_all_prs(&self, source: &AllSource, cursor: Option<String>) -> Result<()> {
         let initial_user_request = cursor.is_none();
         let mut current_cursor = cursor;
         for iteration in 0..ALL_MAX_PAGES {
-            let page = self
-                .gh
-                .search_prs(query, current_cursor.as_deref(), ALL_PAGE_SIZE)
-                .await?;
+            let page = match source {
+                AllSource::Viewer { include_closed } => {
+                    self.gh
+                        .list_all_prs_page(*include_closed, current_cursor.as_deref(), ALL_PAGE_SIZE)
+                        .await?
+                }
+                AllSource::Search { query } => {
+                    self.gh
+                        .search_prs(query, current_cursor.as_deref(), ALL_PAGE_SIZE)
+                        .await?
+                }
+            };
             let mut by_repo: std::collections::HashMap<i64, Vec<crate::models::PullRequest>> =
                 std::collections::HashMap::new();
             for p in &page.items {
@@ -456,20 +539,22 @@ impl Syncer {
 fn req_key(r: &SyncRequest) -> String {
     match r {
         SyncRequest::RefreshRepos | SyncRequest::Tick => "repos".into(),
-        SyncRequest::RefreshPrs { repo_id, query } => format!("prs:{}:{}", repo_id, query),
-        SyncRequest::RefreshIssues { repo_id, query } => format!("issues:{}:{}", repo_id, query),
+        SyncRequest::RefreshPrs { repo_id, source } => format!("prs:{}:{}", repo_id, source.key()),
+        SyncRequest::RefreshIssues { repo_id, source } => {
+            format!("issues:{}:{}", repo_id, source.key())
+        }
         SyncRequest::RefreshReadme { repo_id, .. } => format!("readme:{}", repo_id),
         SyncRequest::FetchPrComments { number, .. } => format!("comments:{}", number),
         SyncRequest::FetchPrDiff { owner, name, number } => format!("diff:{}/{}#{}", owner, name, number),
-        SyncRequest::RefreshAllPrs { query } => format!("all_prs:{}", query),
-        SyncRequest::LoadMorePrs { repo_id, cursor, query } => {
-            format!("prs:more:{}:{}:{}", repo_id, cursor, query)
+        SyncRequest::RefreshAllPrs { source } => format!("all_prs:{}", source.key()),
+        SyncRequest::LoadMorePrs { repo_id, cursor, source } => {
+            format!("prs:more:{}:{}:{}", repo_id, cursor, source.key())
         }
-        SyncRequest::LoadMoreIssues { repo_id, cursor, query } => {
-            format!("issues:more:{}:{}:{}", repo_id, cursor, query)
+        SyncRequest::LoadMoreIssues { repo_id, cursor, source } => {
+            format!("issues:more:{}:{}:{}", repo_id, cursor, source.key())
         }
-        SyncRequest::LoadMoreAllPrs { cursor, query } => {
-            format!("all_prs:more:{}:{}", cursor, query)
+        SyncRequest::LoadMoreAllPrs { cursor, source } => {
+            format!("all_prs:more:{}:{}", cursor, source.key())
         }
         SyncRequest::RefreshReleases { repo_id, allow_commits, .. } => {
             format!("releases:{}:{}", repo_id, allow_commits)

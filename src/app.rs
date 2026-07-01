@@ -13,7 +13,7 @@ use crate::error::Result;
 use crate::filter::{parse_token, FilterState, Pill};
 use crate::github::{Github, MergeMethod, ReviewEvent};
 use crate::models::{Comment, Issue, PullRequest, ReleaseEntry, Repo, SyncStatus};
-use crate::sync::{SyncEvent, SyncRequest};
+use crate::sync::{AllSource, ListSource, SyncEvent, SyncRequest};
 use crate::ui::new_issue::NewIssueState;
 use crate::ui::new_pr::NewPrState;
 
@@ -732,11 +732,18 @@ impl App {
                     }
                 }
             }
-            SyncEvent::AllPrsUpdated { prs, end_cursor, has_more, total, append: _ } => {
+            SyncEvent::AllPrsUpdated { prs, end_cursor, has_more, total, append } => {
                 self.refresh_detail_from(&prs, None);
                 {
                     let tab = self.tab_mut();
-                    let merged = merge_prs_append(tab.all_prs.clone(), prs);
+                    // A fresh (non-append) refresh replaces the list so PRs
+                    // that were closed elsewhere drop out instead of being
+                    // merged back in from the stale copy.
+                    let merged = if append {
+                        merge_prs_append(tab.all_prs.clone(), prs)
+                    } else {
+                        prs
+                    };
                     replace_all_prs_preserving_selection(tab, merged);
                     tab.all_prs_loaded = true;
                     let st = tab.pr_pages.entry(None).or_default();
@@ -998,12 +1005,12 @@ impl App {
                 return Ok(());
             }
             let Some(cursor) = st.end_cursor.clone() else { return Ok(()) };
-            let query = self.build_search_query(RepoView::Prs, None);
+            let source = self.all_prs_source();
             self.tab_mut().pr_pages.entry(None).or_default().loading = true;
             self.flash("loading more PRs…");
             let _ = self
                 .sync_tx
-                .send(SyncRequest::LoadMoreAllPrs { query, cursor })
+                .send(SyncRequest::LoadMoreAllPrs { source, cursor })
                 .await;
             return Ok(());
         }
@@ -1015,12 +1022,12 @@ impl App {
                     return Ok(());
                 }
                 let Some(cursor) = st.end_cursor.clone() else { return Ok(()) };
-                let query = self.build_search_query(RepoView::Prs, Some(&repo));
+                let source = self.pr_list_source(&repo);
                 self.tab_mut().pr_pages.entry(Some(repo.id)).or_default().loading = true;
                 self.flash(&format!("loading more PRs from {}…", repo.full_name()));
                 let _ = self
                     .sync_tx
-                    .send(SyncRequest::LoadMorePrs { repo_id: repo.id, query, cursor })
+                    .send(SyncRequest::LoadMorePrs { repo_id: repo.id, source, cursor })
                     .await;
             }
             RepoView::Issues => {
@@ -1029,12 +1036,12 @@ impl App {
                     return Ok(());
                 }
                 let Some(cursor) = st.end_cursor.clone() else { return Ok(()) };
-                let query = self.build_search_query(RepoView::Issues, Some(&repo));
+                let source = self.issue_list_source(&repo);
                 self.tab_mut().issue_pages.entry(repo.id).or_default().loading = true;
                 self.flash(&format!("loading more issues from {}…", repo.full_name()));
                 let _ = self
                     .sync_tx
-                    .send(SyncRequest::LoadMoreIssues { repo_id: repo.id, query, cursor })
+                    .send(SyncRequest::LoadMoreIssues { repo_id: repo.id, source, cursor })
                     .await;
             }
             RepoView::Releases | RepoView::Readme => {}
@@ -1049,8 +1056,8 @@ impl App {
         }
         if self.tab().is_all_view() {
             self.ensure_filter_seeded(RepoView::Prs);
-            let query = self.build_search_query(RepoView::Prs, None);
-            let _ = self.sync_tx.send(SyncRequest::RefreshAllPrs { query }).await;
+            let source = self.all_prs_source();
+            let _ = self.sync_tx.send(SyncRequest::RefreshAllPrs { source }).await;
             return Ok(());
         }
         let view = self.tab().view;
@@ -1058,18 +1065,18 @@ impl App {
         match view {
             RepoView::Prs => {
                 self.ensure_filter_seeded(RepoView::Prs);
-                let query = self.build_search_query(RepoView::Prs, Some(&repo));
+                let source = self.pr_list_source(&repo);
                 let _ = self
                     .sync_tx
-                    .send(SyncRequest::RefreshPrs { repo_id: repo.id, query })
+                    .send(SyncRequest::RefreshPrs { repo_id: repo.id, source })
                     .await;
             }
             RepoView::Issues => {
                 self.ensure_filter_seeded(RepoView::Issues);
-                let query = self.build_search_query(RepoView::Issues, Some(&repo));
+                let source = self.issue_list_source(&repo);
                 let _ = self
                     .sync_tx
-                    .send(SyncRequest::RefreshIssues { repo_id: repo.id, query })
+                    .send(SyncRequest::RefreshIssues { repo_id: repo.id, source })
                     .await;
             }
             RepoView::Releases => {
@@ -1131,9 +1138,54 @@ impl App {
         parts.join(" ")
     }
 
-    pub fn bootstrap_all_prs_query(&mut self) -> String {
+    /// True when the user has attached filter pills to the current view, in
+    /// which case only the search API can express the query.
+    fn has_filter_pills(&self, view: RepoView, repo: Option<&Repo>) -> bool {
+        let filter = match view {
+            RepoView::Issues => repo.and_then(|r| self.tab().issue_filter.get(&r.id)),
+            _ => self.tab().pr_filter.get(&self.current_pr_selection_key()),
+        };
+        filter.map(|f| !f.pills.is_empty()).unwrap_or(false)
+    }
+
+    /// Pick how to fetch a repo's PR list. The plain (unfiltered) view uses
+    /// the direct repository listing so results are immediately consistent
+    /// and the cache can be reconciled; filter pills force the search API.
+    fn pr_list_source(&self, repo: &Repo) -> ListSource {
+        if self.has_filter_pills(RepoView::Prs, Some(repo)) {
+            ListSource::Search { query: self.build_search_query(RepoView::Prs, Some(repo)) }
+        } else {
+            ListSource::Repo {
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+                include_closed: self.show_closed,
+            }
+        }
+    }
+
+    fn issue_list_source(&self, repo: &Repo) -> ListSource {
+        if self.has_filter_pills(RepoView::Issues, Some(repo)) {
+            ListSource::Search { query: self.build_search_query(RepoView::Issues, Some(repo)) }
+        } else {
+            ListSource::Repo {
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+                include_closed: self.show_closed,
+            }
+        }
+    }
+
+    fn all_prs_source(&self) -> AllSource {
+        if self.has_filter_pills(RepoView::Prs, None) {
+            AllSource::Search { query: self.build_search_query(RepoView::Prs, None) }
+        } else {
+            AllSource::Viewer { include_closed: self.show_closed }
+        }
+    }
+
+    pub fn bootstrap_all_prs_source(&mut self) -> AllSource {
         self.ensure_filter_seeded(RepoView::Prs);
-        self.build_search_query(RepoView::Prs, None)
+        self.all_prs_source()
     }
 
     fn ensure_filter_seeded(&mut self, view: RepoView) {
@@ -2377,8 +2429,8 @@ impl App {
         }
         if self.tab().is_all_view() {
             self.ensure_filter_seeded(RepoView::Prs);
-            let query = self.build_search_query(RepoView::Prs, None);
-            let _ = self.sync_tx.try_send(SyncRequest::RefreshAllPrs { query });
+            let source = self.all_prs_source();
+            let _ = self.sync_tx.try_send(SyncRequest::RefreshAllPrs { source });
             return;
         }
         let view = self.tab().view;
@@ -2388,13 +2440,13 @@ impl App {
         let req = match view {
             RepoView::Prs => {
                 self.ensure_filter_seeded(RepoView::Prs);
-                let query = self.build_search_query(RepoView::Prs, Some(&repo));
-                SyncRequest::RefreshPrs { repo_id: repo.id, query }
+                let source = self.pr_list_source(&repo);
+                SyncRequest::RefreshPrs { repo_id: repo.id, source }
             }
             RepoView::Issues => {
                 self.ensure_filter_seeded(RepoView::Issues);
-                let query = self.build_search_query(RepoView::Issues, Some(&repo));
-                SyncRequest::RefreshIssues { repo_id: repo.id, query }
+                let source = self.issue_list_source(&repo);
+                SyncRequest::RefreshIssues { repo_id: repo.id, source }
             }
             RepoView::Releases => SyncRequest::RefreshReleases {
                 repo_id: repo.id,
@@ -2648,8 +2700,21 @@ impl App {
     async fn do_merge(&mut self, pr: &PullRequest, method: MergeMethodChoice) -> Result<()> {
         let (owner, name, number) = parse_repo(&pr.repo_full_name, pr.number as u64);
         self.gh.merge_pr(&owner, &name, number, method.to_method()).await?;
+        // Reflect the merge immediately instead of waiting for the next sync.
+        let mut merged = pr.clone();
+        merged.state = "merged".into();
+        self.cache.upsert_prs(pr.repo_id, &[merged], false, false).await?;
+        let pr_id = pr.id;
+        for tab in self.tabs.iter_mut() {
+            for p in tab.prs.iter_mut().chain(tab.all_prs.iter_mut()) {
+                if p.id == pr_id {
+                    p.state = "merged".into();
+                }
+            }
+        }
         self.flash(&format!("merged #{} ({})", pr.number, method.label()));
         self.tab_mut().detail = None;
+        self.snap_pr_to_visible();
         self.request_view_data().await?;
         Ok(())
     }

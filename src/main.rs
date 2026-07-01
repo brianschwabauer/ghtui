@@ -113,8 +113,8 @@ async fn run() -> Result<()> {
 
     let mut app = App::new(cache, gh, sync_tx, sync_rx, cfg, args.cd_file).await?;
     {
-        let query = app.bootstrap_all_prs_query();
-        let _ = app.sync_tx.send(crate::sync::SyncRequest::RefreshAllPrs { query }).await;
+        let source = app.bootstrap_all_prs_source();
+        let _ = app.sync_tx.send(crate::sync::SyncRequest::RefreshAllPrs { source }).await;
         let _ = app.sync_tx.send(crate::sync::SyncRequest::RefreshFeed).await;
     }
 

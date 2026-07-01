@@ -1007,3 +1007,105 @@ fn repo_full_name(conn: &Connection, repo_id: i64) -> rusqlite::Result<Option<St
     )
     .optional()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_repo() -> Repo {
+        Repo {
+            id: 1,
+            owner: "me".into(),
+            name: "proj".into(),
+            default_branch: "main".into(),
+            is_private: false,
+            starred: false,
+            pinned: false,
+            hidden: false,
+            section: Section::Active,
+            pushed_at: None,
+            updated_at: None,
+            last_activity_at: None,
+            open_pr_count: 0,
+            open_issue_count: 0,
+            score: 0.0,
+            node_id: None,
+            release_source: ReleaseSource::Unknown,
+            release_source_path: None,
+            releases_fetched_at: None,
+        }
+    }
+
+    fn test_pr(id: i64, number: i64, state: &str) -> PullRequest {
+        PullRequest {
+            id,
+            repo_id: 1,
+            repo_full_name: "me/proj".into(),
+            number,
+            title: format!("pr {}", number),
+            author: "me".into(),
+            state: state.into(),
+            draft: false,
+            mergeable: None,
+            ci_state: CiState::None,
+            review_state: ReviewState::None,
+            head_ref: "feat".into(),
+            base_ref: "main".into(),
+            additions: None,
+            deletions: None,
+            changed_files: None,
+            comments_count: 0,
+            updated_at: Some(Utc::now()),
+            body: None,
+        }
+    }
+
+    /// A PR closed on GitHub drops out of an open-only listing; an
+    /// authoritative (reconciling) upsert must remove its stale open row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_drops_prs_closed_upstream() {
+        let cache = Cache::open_in_memory().unwrap();
+        cache.upsert_repos(&[test_repo()]).await.unwrap();
+
+        // Initial sync: two open PRs.
+        cache
+            .upsert_prs(1, &[test_pr(10, 1, "open"), test_pr(11, 2, "open")], false, false)
+            .await
+            .unwrap();
+
+        // PR #2 was closed on github.com; a fresh open-only listing only
+        // returns #1. Reconcile should drop the zombie row for #2.
+        cache.upsert_prs(1, &[test_pr(10, 1, "open")], false, true).await.unwrap();
+        let prs = cache.list_prs(1).await.unwrap();
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].number, 1);
+    }
+
+    /// Non-authoritative (search) upserts must NOT delete anything.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn merge_only_upsert_keeps_existing_rows() {
+        let cache = Cache::open_in_memory().unwrap();
+        cache.upsert_repos(&[test_repo()]).await.unwrap();
+        cache
+            .upsert_prs(1, &[test_pr(10, 1, "open"), test_pr(11, 2, "open")], false, false)
+            .await
+            .unwrap();
+        cache.upsert_prs(1, &[test_pr(10, 1, "open")], false, false).await.unwrap();
+        assert_eq!(cache.list_prs(1).await.unwrap().len(), 2);
+    }
+
+    /// Reconciling an open-only listing must preserve cached closed/merged
+    /// rows (they can't appear in the fetched set by definition).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_only_reconcile_preserves_closed_rows() {
+        let cache = Cache::open_in_memory().unwrap();
+        cache.upsert_repos(&[test_repo()]).await.unwrap();
+        cache
+            .upsert_prs(1, &[test_pr(10, 1, "open"), test_pr(11, 2, "merged")], false, false)
+            .await
+            .unwrap();
+        cache.upsert_prs(1, &[test_pr(10, 1, "open")], false, true).await.unwrap();
+        let prs = cache.list_prs(1).await.unwrap();
+        assert_eq!(prs.len(), 2);
+    }
+}
